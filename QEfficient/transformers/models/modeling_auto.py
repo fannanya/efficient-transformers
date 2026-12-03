@@ -1846,7 +1846,12 @@ class _QEffAutoModelForImageTextToTextDualQPC:
 
         # DFlash TLM: attach fc/hidden_norm and enable target-layer hidden-state collect.
         self.dflash_tlm = bool(
-            qaic_config and (qaic_config.get("dflash2_checkpoint") or qaic_config.get("target_layer_ids"))
+            qaic_config
+            and (
+                qaic_config.get("dflash2_checkpoint")
+                or qaic_config.get("target_layer_ids")
+                or qaic_config.get("eagle4_dlm_repo")
+            )
         )
         if self.dflash_tlm:
             qaic_config.setdefault("pretrained_model_name_or_path", kwargs.get("pretrained_model_name_or_path"))
@@ -1859,10 +1864,31 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 self.lang_model.hash_params["dflash_hidden_norm"] = str(
                     qaic_config.get("dflash_hidden_norm", "standard")
                 ).lower()
+                if qaic_config.get("dflash_tree", False):
+                    from QEfficient.transformers.models.qwen3_5.modeling_qwen3_5 import (
+                        QEffQwen3_5DFlashTreeDecoderWrapper,
+                    )
+                    from QEfficient.transformers.spd.dflash_tree_onnx import DFlashTreeShapeCleanupTransform
+
+                    self.lang_model.model.__class__ = QEffQwen3_5DFlashTreeDecoderWrapper
+                    self.lang_model._onnx_transforms = [
+                        *self.lang_model._onnx_transforms,
+                        DFlashTreeShapeCleanupTransform,
+                    ]
+                    text_model = self.model.model.language_model
+                    self.lang_model.hash_params["dflash_tree_protocol"] = (
+                        "transient_depth_block_gather_replay_shapes_v3"
+                    )
+                    self.lang_model.hash_params["dflash_tree_width"] = text_model.dflash_tree_width
+                    self.lang_model.hash_params["dflash_tree_nodes"] = text_model.dflash_tree_nodes
+                    self.lang_model.hash_params["dflash_tree_prefill"] = text_model.dflash_tree_prefill
             else:
                 self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
             self.lang_model.hash_params["dflash_dlm_repo"] = qaic_config.get("dflash_dlm_repo")
             self.lang_model.hash_params["target_layer_ids"] = tuple(qaic_config["target_layer_ids"])
+            if qaic_config.get("eagle4_dlm_repo"):
+                self.lang_model.hash_params["eagle4_dlm_repo"] = qaic_config["eagle4_dlm_repo"]
+                self.lang_model.hash_params["eagle4_projection"] = "pre_fc_norm_unscaled_v1"
 
         # ---Sampling---
         if self.dflash_tlm and qaic_config.get("speculative_model_type") == "target":
@@ -2090,6 +2116,11 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             dynamic_axes["lang"]["logits"] = {0: "batch_size", 1: "num_logits_to_keep"}
             hidden_name = "target_hidden_states" if "target_hidden_states" in output_names["lang"] else "hidden_states"
             dynamic_axes["lang"][hidden_name] = {0: "batch_size", 1: "seq_len"}
+            if getattr(self.model.model.language_model, "dflash_tree_nodes", None):
+                dynamic_axes["lang"].pop("num_logits_to_keep", None)
+                inputs["lang"].pop("num_logits_to_keep", None)
+                dynamic_axes["lang"]["logits"] = {0: "batch_size"}
+                dynamic_axes["lang"][hidden_name] = {0: "batch_size"}
         # Prefix only the language-side KV-cache retained buffers (vision buffers are untouched).
         output_names = apply_kv_cache_prefix(output_names, validate_kv_cache_prefix(kv_cache_prefix))
         lang_qaic_config = getattr(self.lang_model, "qaic_config", None)
@@ -2678,6 +2709,12 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                 compiler_options.pop("node_precision_info", None)
 
         # TODO this should be removed once the continous batching is supported for all the models.
+        if getattr(self.lang_model, "hash_params", {}).get("dflash_tree_protocol"):
+            from QEfficient.transformers.spd.dflash_tree_onnx import generate_dflash_tree_npi
+
+            if recurrent_state_dtype is not None:
+                raise ValueError("DFlash trees retain FP32 recurrent states automatically; omit recurrent_state_dtype.")
+            compiler_options["node_precision_info"] = generate_dflash_tree_npi(self.lang_model.onnx_path)
         compiler_options.pop("continuous_batching", None)
         compiler_options.pop("kv_cache_batch_size", None)
         compiler_options.pop("full_batch_size", None)
@@ -2710,12 +2747,21 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             custom_io_lang = {}
             for output_name in output_names["lang"]:
                 if output_name.endswith("_RetainedState"):
+                    state_dtype = kv_cache_dtype
+                    if getattr(self.lang_model, "hash_params", {}).get("eagle4_dlm_repo"):
+                        from QEfficient.transformers.spd.eagle4 import eagle4_cache_precision
+
+                        state_dtype = eagle4_cache_precision(output_name, state_dtype)
                     dtype = _resolve_retained_state_dtype(
                         output_name,
                         model_dtype=CUSTOM_IO_DTYPE_MAP[target_dtype],
-                        kv_cache_dtype=kv_cache_dtype,
+                        kv_cache_dtype=state_dtype,
                         recurrent_state_dtype=recurrent_state_dtype,
                     )
+                    if getattr(self.lang_model, "hash_params", {}).get(
+                        "dflash_tree_protocol"
+                    ) and output_name.startswith(("conv_state.", "recurrent_state.")):
+                        dtype = "float"
                     _add_retained_state_custom_io(
                         custom_io_lang,
                         output_name,
@@ -4323,7 +4369,12 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         # the generic speculative-decoding and sampler transforms wrap model.forward.
         self.dflash_dlm = bool(qaic_config and qaic_config.get("dflash_dlm", False))
         self.dflash_tlm = bool(
-            qaic_config and (qaic_config.get("dflash2_checkpoint") or qaic_config.get("target_layer_ids"))
+            qaic_config
+            and (
+                qaic_config.get("dflash2_checkpoint")
+                or qaic_config.get("target_layer_ids")
+                or qaic_config.get("eagle4_dlm_repo")
+            )
         )
         if self.dflash_dlm:
             from QEfficient.transformers.models.dflash2_draft.modeling_dflash2_draft import DFlash2ForCausalLM
@@ -4333,9 +4384,20 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 self.hash_params["dflash_architecture"] = "dflash2"
                 self.hash_params["dflash_residual_scale"] = float(self.model.model.residual_scale)
                 self.hash_params["dflash_emit_selector_hidden"] = bool(self.model.emit_selector_hidden)
+                if qaic_config.get("dflash_tree"):
+                    from QEfficient.transformers.spd.dflash_tree_onnx import DFlashCandidateOutputTransform
+
+                    top_k = self.model.config.dflash_config["selector_top_k"]
+                    if not self.model.emit_selector_hidden or top_k < 2:
+                        raise ValueError("DFlash2 tree drafts require selector hidden outputs and selector_top_k > 1.")
+                    self.hash_params["dflash_candidate_top_k"] = top_k
+                    self.hash_params["dflash_candidate_output"] = "topk_features_v1"
+                    self._onnx_transforms = [*self._onnx_transforms, DFlashCandidateOutputTransform]
                 if qaic_config.get("dflash_tlm_repo"):
                     self.hash_params["dflash_tlm_repo"] = str(qaic_config["dflash_tlm_repo"])
             else:
+                if qaic_config.get("dflash_tree"):
+                    raise ValueError("Compact tree candidate outputs require a DFlash2 draft checkpoint.")
                 self.model, _ = DFlashTransform.apply(self.model, qaic_config)
                 self.model, _ = DFlashDLMTransform.apply(self.model, qaic_config)
                 self.hash_params["dflash_attention"] = "per_layer_window_v1"
@@ -4353,6 +4415,9 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             else:
                 self.model, _ = DFlashTLMTransform.apply(self.model, qaic_config)
             self.hash_params["target_layer_ids"] = tuple(qaic_config["target_layer_ids"])
+            if qaic_config.get("eagle4_dlm_repo"):
+                self.hash_params["eagle4_dlm_repo"] = qaic_config["eagle4_dlm_repo"]
+                self.hash_params["eagle4_projection"] = "pre_fc_norm_unscaled_v1"
             if self.model.config.model_type == "gpt_oss" and not qaic_config.get("dflash2_checkpoint"):
                 self.hash_params["dflash_hidden_norm"] = "custom_rms_norm_v1"
 
@@ -5388,6 +5453,11 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         if getattr(self, "dflash_dlm", None) and getattr(self.model, "emit_selector_hidden", False):
             output_names.append("selector_hidden")
             dynamic_axes["selector_hidden"] = {0: "batch_size", 1: "seq_len"}
+        if self.hash_params.get("dflash_candidate_top_k") is not None:
+            if QEFFBaseModel._layerwise_active or kwargs.get("use_onnx_subfunctions", False):
+                raise ValueError("Compact tree drafts currently require flat, non-layerwise ONNX export.")
+            onnx_transform_kwargs["dflash_candidate_top_k"] = self.hash_params["dflash_candidate_top_k"]
+            onnx_transform_kwargs["dflash_candidate_vocab_size"] = self.model.config.vocab_size
         if getattr(self, "dflash_tlm", None):
             output_names.append("hidden_states")
             dynamic_axes["logits"] = {0: "batch_size", 1: "num_logits_to_keep"}
@@ -5998,10 +6068,15 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                     default_dtype=kv_cache_dtype,
                 )
                 for retained_state_name in retained_state_names:
+                    state_dtype = retained_state_custom_io_dtypes.get(retained_state_name, kv_cache_dtype)
+                    if getattr(self, "hash_params", {}).get("eagle4_dlm_repo"):
+                        from QEfficient.transformers.spd.eagle4 import eagle4_cache_precision
+
+                        state_dtype = eagle4_cache_precision(retained_state_name, state_dtype)
                     _add_retained_state_custom_io(
                         custom_io,
                         f"{retained_state_name}{kv_infix}_RetainedState",
-                        dtype=retained_state_custom_io_dtypes.get(retained_state_name, kv_cache_dtype),
+                        dtype=state_dtype,
                         use_onnx_subfunctions=use_onnx_subfunctions,
                     )
         else:

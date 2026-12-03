@@ -1146,10 +1146,13 @@ def compile_dflash2_dlm_qpc(
     hf_token: str | None = None,
     local_files_only: bool = False,
     check_only: bool = False,
+    tree: bool = False,
 ) -> str | None:
     """Load, validate, and compile a DFlash-2 draft QPC."""
     config_block_size = inspect_dflash2_draft(draft_model, hf_token, local_files_only)
     block_size = block_size or config_block_size
+    if tree and not emit_selector_hidden:
+        raise ValueError("Tree candidate QPCs require emit_selector_hidden=True.")
     if check_only:
         return None
 
@@ -1162,6 +1165,7 @@ def compile_dflash2_dlm_qpc(
             "dflash_tlm_repo": tlm_model,
             "dflash_emit_selector_hidden": emit_selector_hidden,
             "dflash_residual_scale": residual_scale,
+            **({"dflash_tree": True} if tree else {}),
         },
         local_files_only=local_files_only,
     )
@@ -1210,6 +1214,8 @@ def compile_dflash2_tlm_qpc(
     target_absmax: float = 128.0,
     mos: int = 1,
     node_precision_info: bool | str = True,
+    tree: bool = False,
+    tree_width: int | None = None,
     hf_token: str | None = None,
     local_files_only: bool = False,
     check_only: bool = False,
@@ -1229,6 +1235,14 @@ def compile_dflash2_tlm_qpc(
         "dflash2_checkpoint": draft_model,
         "dflash_target_absmax": target_absmax,
     }
+    if tree:
+        if target_auto_class != "image_text_to_text" or not kv_offload or tlm_config.model_type != "qwen3_5":
+            raise ValueError("DFlash trees require the dense hybrid image_text_to_text decoder with KV offload.")
+        qaic_config.update(dflash_tree=True, dflash_tree_prefill=prefill_seq_len)
+        if tree_width is not None:
+            qaic_config["dflash_tree_width"] = tree_width
+    elif tree_width is not None:
+        raise ValueError("tree_width requires tree=True.")
     if target_layer_offset:
         num_layers = int(getattr(tlm_config, "text_config", tlm_config).num_hidden_layers)
         shifted = [layer_id + target_layer_offset for layer_id in draft_meta["target_layer_ids"]]

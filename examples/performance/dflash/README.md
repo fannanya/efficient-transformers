@@ -24,6 +24,103 @@ for custom text-only input. Override image inputs with `--image_url` and
 
 **Supported models:** Llama-3.1-8B-Instruct, Qwen3-4B, Qwen3-8B, GPT-OSS-20B, GPT-OSS-120B (see `--help` for the full list).
 
+### Experimental Qwen hybrid trees
+
+Tree verification is opt-in with `--tree`; omitting it preserves the existing
+normal inference path and QPC output contracts. This implementation currently
+supports a dense `qwen3_5` hybrid target paired with a DFlash2 draft, batch one,
+and one target QPC owning all retained state. Continuous batching, context-length
+blocking, layerwise export, and separate prefill/verification target QPCs are not
+supported in tree mode.
+
+Qwen's linear-attention layers retain convolution history and Gated-DeltaNet
+state, not just attention KV. Compacting attention KV cannot restore these states
+after a rejected branch. Tree verification therefore forks each node's actual
+parent state by depth, retains only the current speculative frontier, and commits
+only the previously accepted chronological prefix. Speculative attention KV
+remains transient and ancestor-masked; it never occupies canonical context slots.
+Logical token positions remain separate from physical tree-node indices.
+
+Tree width defaults to the checkpoint's `selector_top_k`; `--tree-width` can
+reduce it. With block size 8 and K=16, the graph has 128 physical tree slots
+(at most 113 valid nodes), **8 replay slots**, and an independent prefill width
+of 128. The verification input is therefore 136 positions, not 128 replay
+tokens. Retained convolution and recurrent state use FP32 in tree mode; attention
+KV can still use MXINT8. Do not pass `recurrent_state_dtype` for a tree compile.
+
+Compile both sides explicitly before running the tree example:
+
+```python
+from examples.performance.dflash.utils import (
+    compile_dflash2_dlm_qpc,
+    compile_dflash2_tlm_qpc,
+)
+
+target_checkpoint = "/path/to/Qwen3.8-27B"
+draft_checkpoint = "/path/to/Qwen3.8-27B-DFlash2"
+common = dict(ctx_len=4096, num_devices=4, num_cores=8)
+draft_qpc = compile_dflash2_dlm_qpc(
+    target_checkpoint, draft_checkpoint, tree=True, **common,
+)
+target_qpc = compile_dflash2_tlm_qpc(
+    target_checkpoint, draft_checkpoint,
+    target_auto_class="image_text_to_text", tree=True,
+    prefill_seq_len=128, kv_offload=True, lang_only=True, **common,
+)
+```
+
+`tree=True` on the draft helper exports top-K IDs, scores and selector features
+instead of full-vocabulary logits. It does not remove the vocabulary-head
+computation, change draft weights, or branch the draft KV cache. The normal
+full-logits graph remains available with `tree=False`. The normal bigram-greedy
+chain remains protected inside the proposal tree, including the checkpoint's
+position-zero selector behavior. Candidate ties use ONNX TopK ordering; compare
+shortlist membership and the resulting greedy chain when validating quantized
+QPCs against an existing full-logits QPC.
+The protected chain is defined on the supplied shortlist. A tie at the K-th
+candidate can change shortlist membership relative to NumPy `argpartition`;
+this does not change the normal, non-tree QPC or target-greedy verification.
+
+```bash
+python basic_inference_text.py --model_name Qwen3.8-27B --tree \
+    --tlm_hf_path /path/to/Qwen3.8-27B \
+    --selector-checkpoint /path/to/matching/DFlash2/selector/weights \
+    --tlm_qpc /path/to/tree/target/qpc --dlm_qpc /path/to/compact/draft/qpc \
+    --tlm_devices 0,1,2,3 --dlm_devices 4,5,6,7 \
+    --prefill_seq_len 128 --ctx_len 4096 --generation_len 128
+```
+
+The selector override must match the compiled draft configuration. The example
+refuses a normal target QPC because it cannot verify branched recurrent state.
+Acceptance is reported as **accepted draft tokens plus one target token per
+round**. Timings include host/runtime overhead, and target timing includes the
+accepted-prefix replay. CPU/ORT and reduced-model device parity are regression
+gates, not evidence of full-model HumanEval acceptance or end-to-end speedup.
+The maximum-width tree is a capacity choice, not a claim that it is faster than
+a narrower tree or the normal block verifier.
+
+Measured draft-only checkpoint comparison on December 2, 2026: HumanEval/0,
+134 prompt tokens, context capacity 4096, 4 devices × 8 cores, 5 warmups and
+30 timed calls per variant. Compact K=16 output reduced median DFlash2 call
+latency from 13.803 ms to 11.179 ms (**1.235×**), and transferred output from
+7,954,432 bytes to 9,728 bytes. That is **626.2 draft proposals/s**, counting
+seven proposals per parallel block, excluding the target root. Shortlist sets,
+unary scores, selector features and the protected greedy chain matched the
+original full-logits QPC exactly on this sample. This is not an EAGLE-4 sequential
+decode rate, tree acceptance measurement, or full HumanEval result. Pure device
+compute timing is unavailable: the installed SDK returned zero profiling
+samples, so its zero counters are not reported as latencies.
+
+Regression validation for this implementation: 225 DFlash transform tests and
+154 focused EAGLE-4, DFlash2 and normal Qwen hybrid quickchecks passed on CPU/ORT.
+A reduced four-layer hybrid QPC also matched ORT's valid-node predictions for
+prefill and replay lengths 0, 1 and 4 on AI100, with FP32 retained linear states.
+This reduced device check does not establish full 27B model parity. ORT currently
+emits internal shape-allocation warnings for the two shape-specialized branches;
+numerical parity is tested despite those warnings. Use local compiler scratch
+(`TMPDIR`) on a filesystem supporting `fallocate`; NFS scratch can fail before
+QPC generation even when ample disk space is available.
+
 ### Single prompt
 
 ```bash

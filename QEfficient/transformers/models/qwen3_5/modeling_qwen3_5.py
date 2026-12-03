@@ -8,6 +8,7 @@
 import math
 from typing import List, Optional, Tuple, Type, Union
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from qwen_vl_utils import smart_resize
@@ -60,6 +61,12 @@ from QEfficient.transformers.models._layerwise import (
     resolve_layer_window,
 )
 from QEfficient.transformers.spd.dflash import compute_dflash_target_hidden_states, dflash_chunk_gated_delta_scan
+from QEfficient.transformers.spd.dflash_tree import (
+    scatter_committed_prefix,
+    tree_attention,
+    tree_causal_conv,
+    tree_recurrent_gdn,
+)
 from QEfficient.transformers.spd.spd_transform_forward import filter_hidden_states
 from QEfficient.utils import constants
 from QEfficient.utils._utils import IOInfo, get_padding_shape_from_config
@@ -610,7 +617,25 @@ class QEffQwen3_5Attention(Qwen3_5Attention):
         if past_key_values is not None and dflash_commit_final is not None and batch_index is None:
             batch_index = torch.arange(hidden_states.shape[0], device=hidden_states.device).reshape(-1, 1)
 
-        if use_blocking:
+        tree_mask = kwargs.get("dflash_tree_mask")
+        if tree_mask is not None:
+            if past_key_values is None or use_blocking:
+                raise ValueError("Tree verification requires preallocated unblocked target KV.")
+            cache_layer = past_key_values.kv_layers[self.layer_idx]
+            attn_output, cache_layer.keys, cache_layer.values = tree_attention(
+                query_states,
+                key_states,
+                value_states,
+                position_ids[0],
+                cache_layer.keys,
+                cache_layer.values,
+                tree_mask,
+                self.scaling,
+                self.num_key_value_groups,
+            )
+            attn_output = attn_output.transpose(1, 2)
+            attn_weights = None
+        elif use_blocking:
             attn_output, attn_weights = generic_blocked_attention_interface(
                 module=self,
                 query=query_states,
@@ -638,9 +663,15 @@ class QEffQwen3_5Attention(Qwen3_5Attention):
                 if comp_ctx_lengths is not None:
                     attention_mask = attention_mask[:, :, :, : comp_ctx_lengths.shape[-1]]
                     cache_kwargs["CCL"] = attention_mask.shape[-1]
-                key_states, value_states = past_key_values.update(
-                    key_states, value_states, self.layer_idx, cache_kwargs
-                )
+                if getattr(self, "dflash_tree_enabled", False):
+                    cache_layer = past_key_values.kv_layers[self.layer_idx]
+                    cache_layer.keys = scatter_committed_prefix(cache_layer.keys, position_ids[0], key_states)
+                    cache_layer.values = scatter_committed_prefix(cache_layer.values, position_ids[0], value_states)
+                    key_states, value_states = cache_layer.keys, cache_layer.values
+                else:
+                    key_states, value_states = past_key_values.update(
+                        key_states, value_states, self.layer_idx, cache_kwargs
+                    )
 
             attn_output, attn_weights = eager_attention_forward(
                 self,
@@ -1053,6 +1084,8 @@ class QEffQwen3_5GatedDeltaNet(Qwen3_5GatedDeltaNet):
         dflash_chunk_size: int | None = None,
         return_cache_states: bool = False,
         dflash_commit_final: torch.Tensor | None = None,
+        dflash_tree_mask: torch.Tensor | None = None,
+        dflash_tree_parents: torch.Tensor | None = None,
     ):
         batch_size, seq_len, _ = hidden_states.shape
 
@@ -1117,28 +1150,39 @@ class QEffQwen3_5GatedDeltaNet(Qwen3_5GatedDeltaNet):
                 recurrent_state = recurrent_state * recurrent_keep
 
             if dflash_commit_final is not None:
+                suffix_length = dflash_tree_mask.shape[-1] if dflash_tree_mask is not None else dflash_chunk_size
                 # Leave retained rows untouched when verification has no prefix to commit.
                 commit_rows = (position_ids[0] >= 0).any(dim=1, keepdim=True)
                 commit_rows = commit_rows & (
-                    dflash_commit_final.bool() | (position_ids[0, :, :-dflash_chunk_size] >= 0).any(dim=1, keepdim=True)
+                    dflash_commit_final.bool() | (position_ids[0, :, :-suffix_length] >= 0).any(dim=1, keepdim=True)
                 )
                 # Replay padding must not become history for the verification half.
                 prefix_qkv, prefix_conv_state = qeff_torch_causal_conv1d_update(
-                    mixed_qkv[:, :, :-dflash_chunk_size],
+                    mixed_qkv[:, :, :-suffix_length],
                     conv_state,
                     self.conv1d.weight.squeeze(1),
-                    position_ids[:, :, :-dflash_chunk_size],
+                    position_ids[:, :, :-suffix_length],
                     self.conv1d.bias,
                     dflash=True,
                 )
-                suffix_qkv, final_conv_state = qeff_torch_causal_conv1d_update(
-                    mixed_qkv[:, :, -dflash_chunk_size:],
-                    prefix_conv_state,
-                    self.conv1d.weight.squeeze(1),
-                    position_ids[:, :, -dflash_chunk_size:],
-                    self.conv1d.bias,
-                    dflash=True,
-                )
+                if dflash_tree_mask is not None:
+                    suffix_qkv, final_conv_state = tree_causal_conv(
+                        mixed_qkv[:, :, -suffix_length:],
+                        prefix_conv_state,
+                        self.conv1d.weight.squeeze(1),
+                        position_ids[0, :, -suffix_length:],
+                        dflash_tree_parents,
+                        self.conv1d.bias,
+                    )
+                else:
+                    suffix_qkv, final_conv_state = qeff_torch_causal_conv1d_update(
+                        mixed_qkv[:, :, -suffix_length:],
+                        prefix_conv_state,
+                        self.conv1d.weight.squeeze(1),
+                        position_ids[:, :, -suffix_length:],
+                        self.conv1d.bias,
+                        dflash=True,
+                    )
                 mixed_qkv = torch.cat([prefix_qkv, suffix_qkv], dim=-1)
                 new_conv_state = torch.where(dflash_commit_final.bool(), final_conv_state, prefix_conv_state)
             else:
@@ -1207,7 +1251,38 @@ class QEffQwen3_5GatedDeltaNet(Qwen3_5GatedDeltaNet):
 
         # ── Recurrent State ───────────────────────────────────
         if cache_params is not None:
-            if dflash_chunk_size is not None:
+            if dflash_tree_mask is not None:
+                prefix_length = seq_len - dflash_tree_mask.shape[-1]
+                prefix_output, prefix_state = self.chunk_gated_delta_rule(
+                    query[:, :prefix_length],
+                    key[:, :prefix_length],
+                    value[:, :prefix_length],
+                    g=g[:, :prefix_length],
+                    beta=beta[:, :prefix_length],
+                    position_ids=position_ids[:, :, :prefix_length],
+                    chunk_size=dflash_chunk_size,
+                    initial_state=recurrent_state,
+                    output_final_state=True,
+                    use_qk_l2norm_in_kernel=True,
+                    mask_causal=self._mask_causal[:dflash_chunk_size, :dflash_chunk_size],
+                    mask_strict=self._mask_strict[:dflash_chunk_size, :dflash_chunk_size],
+                    ones_lower=self._ones_lower[:dflash_chunk_size, :dflash_chunk_size],
+                    eye=self._eye[:dflash_chunk_size, :dflash_chunk_size],
+                    use_matrix_solve=getattr(self, "dflash_matrix_solve", True),
+                    dflash_commit_final=torch.ones_like(dflash_commit_final),
+                )
+                tree_output, last_recurrent_state = tree_recurrent_gdn(
+                    query[:, prefix_length:],
+                    key[:, prefix_length:],
+                    value[:, prefix_length:],
+                    g[:, prefix_length:],
+                    beta[:, prefix_length:],
+                    prefix_state,
+                    position_ids[0, :, prefix_length:],
+                    dflash_tree_parents,
+                )
+                core_attn_out = torch.cat([prefix_output, tree_output], dim=1)
+            elif dflash_chunk_size is not None:
                 # DFlash uses a fixed multi-token shape, including prefix replay.
                 # Select at export time so no one-token recurrent branch is traced.
                 if self.gdn_chunk_size < dflash_chunk_size:
@@ -1377,6 +1452,8 @@ class QEffQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 dflash_chunk_size=dflash_chunk_size,
                 return_cache_states=return_cache_states,
                 dflash_commit_final=dflash_commit_final,
+                dflash_tree_mask=kwargs.pop("dflash_tree_mask", None),
+                dflash_tree_parents=kwargs.pop("dflash_tree_parents", None),
             )
             if return_cache_states:
                 hidden_states, conv_state, recurrent_state = hidden_states
@@ -2118,6 +2195,8 @@ class QEffQwen3_5DecoderWrapper(nn.Module):
         comp_ctx_lengths: Optional[List[int]] = None,
         cache_commit: torch.Tensor | None = None,
         num_logits_to_keep: torch.LongTensor | None = None,
+        dflash_tree_mask: torch.Tensor | None = None,
+        dflash_tree_parents: torch.Tensor | None = None,
     ):
         # Continuous batching also supplies batch_index for prefill. Folded
         # attention is decode-only, so do not infer it from batch_index alone.
@@ -2157,11 +2236,18 @@ class QEffQwen3_5DecoderWrapper(nn.Module):
             gdn_num_head_blocks=gdn_num_head_blocks,
             use_cache=True,
             cache_commit=cache_commit,
+            dflash_tree_mask=dflash_tree_mask,
+            dflash_tree_parents=dflash_tree_parents,
         )
         image_idx = (indices1.max() + 1).unsqueeze(0).unsqueeze(0)
         if getattr(self.language_model, "target_layer_ids", None):
             hidden_states = outputs.last_hidden_state
-            if num_logits_to_keep is not None:
+            target_hidden = outputs.hidden_states
+            if dflash_tree_mask is not None:
+                node_count = dflash_tree_mask.shape[-1]
+                hidden_states = hidden_states[:, -node_count:]
+                target_hidden = target_hidden[:, -node_count:]
+            elif num_logits_to_keep is not None:
                 hidden_states = filter_hidden_states(hidden_states, position_ids[0], num_logits_to_keep)
             logits = self.model.lm_head(hidden_states).float()
             qaic_config = getattr(self, "qaic_config", None) or {}
@@ -2174,7 +2260,7 @@ class QEffQwen3_5DecoderWrapper(nn.Module):
                 predictions,
                 vision_embeds,
                 image_idx,
-                outputs.hidden_states,
+                target_hidden,
                 outputs.past_key_values,
             )
         logit_index = position_ids[0].to(torch.int32).argmax(1, keepdim=True)
@@ -2184,6 +2270,74 @@ class QEffQwen3_5DecoderWrapper(nn.Module):
         logits = self.model.lm_head(hidden_states)
         vision_embeds = vision_embeds.clone()
         return logits, vision_embeds, image_idx, outputs.past_key_values[: len(past_key_values)]
+
+
+class QEffQwen3_5DFlashTreeDecoderWrapper(QEffQwen3_5DecoderWrapper):
+    def forward(
+        self,
+        input_ids=None,
+        vision_embeds=None,
+        position_ids=None,
+        image_idx=None,
+        past_key_values=None,
+        batch_index=None,
+        comp_ctx_lengths=None,
+        cache_commit=None,
+        num_logits_to_keep=None,
+        dflash_tree_mask=None,
+        dflash_tree_parents=None,
+    ):
+        if batch_index is not None or comp_ctx_lengths is not None:
+            raise ValueError("Experimental DFlash trees require batch one without context-length blocking.")
+        node_count = self.language_model.dflash_tree_nodes
+        chunk_size = self.language_model.dflash_chunk_size
+        prefill_length = self.language_model.dflash_tree_prefill
+        verify_length = chunk_size + node_count
+        if not torch.onnx.is_in_onnx_export() and input_ids.shape[1] not in (prefill_length, verify_length):
+            raise ValueError("Tree target input must match the compiled prefill or replay-plus-tree width.")
+        is_tree = torch.full_like(cache_commit, input_ids.shape[1]) == verify_length
+        maximum_length = max(prefill_length, verify_length)
+        padded_ids = F.pad(input_ids, (0, maximum_length - input_ids.shape[1]))
+        padded_positions = F.pad(position_ids, (0, maximum_length - position_ids.shape[-1]), value=-1)
+        normal = super().forward(
+            input_ids=padded_ids[:, :prefill_length],
+            vision_embeds=vision_embeds,
+            position_ids=padded_positions[:, :, :prefill_length],
+            image_idx=image_idx,
+            past_key_values=past_key_values,
+            cache_commit=torch.ones_like(cache_commit),
+            num_logits_to_keep=torch.zeros(chunk_size, 1, dtype=torch.long, device=input_ids.device),
+        )
+        tree = super().forward(
+            input_ids=padded_ids[:, :verify_length],
+            vision_embeds=vision_embeds,
+            position_ids=padded_positions[:, :, :verify_length],
+            image_idx=image_idx,
+            past_key_values=past_key_values,
+            cache_commit=torch.zeros_like(cache_commit),
+            dflash_tree_mask=dflash_tree_mask,
+            dflash_tree_parents=dflash_tree_parents,
+        )
+        capacity = max(prefill_length, node_count)
+        normal = (
+            F.pad(normal[0], (0, capacity - chunk_size)),
+            *normal[1:3],
+            F.pad(normal[3], (0, 0, 0, capacity - prefill_length)),
+            normal[4],
+        )
+        tree = (
+            F.pad(tree[0], (0, capacity - node_count)),
+            *tree[1:3],
+            F.pad(tree[3], (0, 0, 0, capacity - node_count)),
+            tree[4],
+        )
+
+        def select_outputs(tree_outputs, normal_outputs):
+            if isinstance(tree_outputs, (tuple, list)):
+                return tuple(select_outputs(left, right) for left, right in zip(tree_outputs, normal_outputs))
+            return torch.where(is_tree, tree_outputs, normal_outputs)
+
+        return select_outputs(tree, normal)
 
 
 class QEffQwen3_5ForConditionalGeneration(Qwen3_5ForConditionalGeneration):
@@ -2426,6 +2580,26 @@ class QEffQwen3_5ForConditionalGeneration(Qwen3_5ForConditionalGeneration):
             return spec
 
         decode_seq_len = 2 * chunk_size if getattr(language_model, "target_layer_ids", None) else 1
+        if getattr(language_model, "dflash_tree_nodes", None):
+            if prefill_seq_len != language_model.dflash_tree_prefill:
+                raise ValueError("Tree prefill_seq_len must match dflash_tree_prefill in qaic_config.")
+            if continuous_batching or comp_ctx_lengths_prefill is not None or comp_ctx_lengths_decode is not None:
+                raise ValueError("Experimental DFlash trees do not support continuous batching or KV blocking yet.")
+            tree_specializations = (
+                {
+                    "vision": vision,
+                    "lang": [
+                        _build_lang_spec(prefill_seq_len),
+                        _build_lang_spec(chunk_size + language_model.dflash_tree_nodes, is_decode=True),
+                    ],
+                }
+                if kv_offload
+                else [
+                    _build_lang_spec(prefill_seq_len),
+                    _build_lang_spec(chunk_size + language_model.dflash_tree_nodes, is_decode=True),
+                ]
+            )
+            return tree_specializations, compiler_options
         if getattr(language_model, "target_layer_ids", None) and prefill_seq_len < decode_seq_len:
             raise ValueError("Qwen3.5 DFlash requires prefill_seq_len >= 2 * block_size.")
         lang = []
@@ -2480,6 +2654,11 @@ class QEffQwen3_5ForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         language_model = getattr(getattr(self, "model", None), "language_model", None)
         if getattr(language_model, "target_layer_ids", None):
             lang_dynamic_axes["hidden_states"] = {0: input_batch_axis, 1: "seq_len"}
+            if getattr(language_model, "dflash_tree_nodes", None):
+                lang_dynamic_axes["logits"] = {0: input_batch_axis}
+                lang_dynamic_axes["hidden_states"] = {0: input_batch_axis}
+                lang_dynamic_axes["dflash_tree_mask"] = {0: input_batch_axis}
+                lang_dynamic_axes["dflash_tree_parents"] = {0: input_batch_axis}
 
         for i in range(num_layers):
             if self.config.text_config.layer_types[i] == "full_attention":
@@ -2524,6 +2703,8 @@ class QEffQwen3_5ForConditionalGeneration(Qwen3_5ForConditionalGeneration):
             # Keep tracing small; the scripted scan preserves the dynamic chunk count.
             chunk_size = getattr(self.model.language_model, "dflash_chunk_size", QWEN3_5_DFLASH_CHUNK_SIZE)
             dummy_seq_len = 2 * chunk_size
+            if getattr(self.model.language_model, "dflash_tree_nodes", None):
+                dummy_seq_len = chunk_size + self.model.language_model.dflash_tree_nodes
         bs = kwargs.get("batch_size", constants.ONNX_EXPORT_EXAMPLE_BATCH_SIZE)
         if kwargs.get("weight_free", False):
             bs = max(2, bs)
@@ -2565,6 +2746,25 @@ class QEffQwen3_5ForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         lang_inputs["image_idx"] = torch.zeros((inputs_shapes["image_idx"]), dtype=torch.int64)
         if is_dflash:
             lang_inputs["cache_commit"] = torch.ones(1, dtype=torch.int64)
+            if getattr(self.model.language_model, "dflash_tree_nodes", None):
+                from QEfficient.generation.dflash_tree_generation import DFlashProposalTree, DFlashTreeConfig
+
+                tree_width = self.model.language_model.dflash_tree_width
+                tree_config = DFlashTreeConfig(chunk_size, tree_width, tree_width)
+                valid = np.ones((chunk_size, tree_width), dtype=bool)
+                valid[0, 1:] = False
+                tree = DFlashProposalTree(
+                    tree_config,
+                    np.zeros_like(valid, dtype=np.int64),
+                    np.zeros_like(valid, dtype=np.int64),
+                    valid,
+                )
+                tree_positions = torch.from_numpy(tree.positions(chunk_size))
+                prefix_positions = torch.arange(chunk_size)[None]
+                lang_inputs["position_ids"] = torch.cat([prefix_positions, tree_positions], dim=1)[None].repeat(4, 1, 1)
+                lang_inputs["cache_commit"].zero_()
+                lang_inputs["dflash_tree_mask"] = torch.from_numpy(tree.ancestor_mask())
+                lang_inputs["dflash_tree_parents"] = torch.from_numpy(tree.parents[None])
 
         cache_seq_len = int(kwargs.get("ctx_len") or dummy_seq_len)
         kv_cache_shape = get_padding_shape_from_config(

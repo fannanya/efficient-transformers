@@ -1636,3 +1636,781 @@ class TestComputeDFlashTargetHiddenStates:
         expected = hidden_norm(fc(torch.cat(target_hidden_list, dim=-1)))
         assert result.shape == (2, 5, hidden)
         assert torch.equal(result, expected)
+
+
+def test_eagle4_tlm_moves_exact_pre_fc_norms_and_uses_post_layer_indices(tmp_path):
+    from safetensors.torch import save_file
+
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.pytorch_transforms import DFlashTLMTransform
+    from tests.unit_test.models.test_model_quickcheck import _eagle4_tiny_config
+
+    config = _eagle4_tiny_config()
+    config.save_pretrained(tmp_path)
+    draft = Eagle4Draft(config)
+    save_file(draft.state_dict(), str(tmp_path / "model.safetensors"))
+    target = make_tiny_qwen3_5_vlm()
+    model, transformed = DFlashTLMTransform.apply(
+        target, {"target_layer_ids": [1, 2, 3], "eagle4_dlm_repo": str(tmp_path)}
+    )
+    assert transformed
+    decoder = model.model.language_model
+    assert isinstance(decoder.hidden_norm, nn.Identity)
+    assert decoder.target_layer_ids == [1, 2, 3]
+    torch.testing.assert_close(decoder.fc.fc.weight, draft.fc.weight, atol=0, rtol=0)
+    features = [torch.randn(1, 5, 32) * scale for scale in (0.1, 2.0, 30.0)]
+    expected = draft.project_target(features)
+    actual = decoder.hidden_norm(decoder.fc(torch.cat(features, dim=-1)))
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    with pytest.raises(ValueError, match="post-decoder"):
+        DFlashTLMTransform.apply(target, {"target_layer_ids": [0, 1, 2], "eagle4_dlm_repo": str(tmp_path)})
+
+
+@pytest.mark.parametrize("output_mode", ["all_positions", "last_valid"])
+def test_eagle4_spd_matches_hf_qwen_hybrid_greedy(output_mode):
+    import numpy as np
+
+    from QEfficient.generation.eagle4_generation import TorchEagle4Draft, TorchEagle4Target, run_eagle4_spd
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from tests.unit_test.models.test_model_quickcheck import _eagle4_tiny_config
+
+    torch.manual_seed(109)
+    target = make_tiny_qwen3_5_vlm()
+    config = _eagle4_tiny_config()
+    config.vocab_size = VOCAB_SIZE
+    draft = Eagle4Draft(config, output_mode=output_mode).eval()
+    input_ids = np.array([[10, 11, 12, 13, 14]], dtype=np.int64)
+    with torch.inference_mode():
+        expected = target.generate(
+            torch.from_numpy(input_ids), max_new_tokens=8, do_sample=False, eos_token_id=None, pad_token_id=0
+        )[0, 5:].tolist()
+    metrics = run_eagle4_spd(
+        input_ids,
+        TorchEagle4Target(target, draft.target_projection(), draft.target_layer_ids),
+        TorchEagle4Draft(draft, context_length=64),
+        num_draft_tokens=3,
+        max_new_tokens=8,
+    )
+    assert metrics.generated_ids == expected
+
+
+def test_eagle4_last_valid_ort_matches_legacy_acceptance_and_hf_greedy(tmp_path):
+    import onnxruntime as ort
+
+    from QEfficient.generation.eagle4_generation import SessionEagle4Draft, TorchEagle4Target, run_eagle4_spd
+    from QEfficient.transformers.models.eagle4_draft import Eagle4Draft
+    from QEfficient.transformers.models.eagle4_draft.modeling_qeff_eagle4 import QEffEagle4Draft
+    from tests.unit_test.models.test_model_quickcheck import _eagle4_tiny_config
+
+    torch.manual_seed(114)
+    target = make_tiny_qwen3_5_vlm()
+    config = _eagle4_tiny_config()
+    config.vocab_size = VOCAB_SIZE
+    draft_model = Eagle4Draft(config).eval()
+    input_ids = np.array([[10, 11, 12, 13, 14]], dtype=np.int64)
+    with torch.inference_mode():
+        expected = target.generate(
+            torch.from_numpy(input_ids), max_new_tokens=16, do_sample=False, eos_token_id=None, pad_token_id=0
+        )[0, 5:].tolist()
+    results = []
+    for output_mode in ("all_positions", "last_valid"):
+        model = copy.deepcopy(draft_model)
+        model.output_mode = output_mode
+        path = QEffEagle4Draft(model).export(export_dir=tmp_path, context_length=64, sequence_length=8)
+        session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        draft = SessionEagle4Draft(session, config, 64, backend="ort", output_mode=output_mode)
+        metrics = run_eagle4_spd(
+            input_ids,
+            TorchEagle4Target(copy.deepcopy(target), draft_model.target_projection(), draft_model.target_layer_ids),
+            draft,
+            num_draft_tokens=7,
+            max_new_tokens=16,
+        )
+        assert metrics.generated_ids == expected
+        results.append(metrics)
+    assert results[0].generated_sources == results[1].generated_sources
+    assert results[0].acceptance_history == results[1].acceptance_history
+    assert results[0].acceptance_fraction == results[1].acceptance_fraction
+    assert results[0].total_proposed_tokens == results[1].total_proposed_tokens
+
+
+@pytest.mark.parametrize("batch_size", [1, 3])
+@pytest.mark.parametrize("strided", [False, True])
+def test_dflash_tree_parent_gather_uses_blocks_and_matches_ort(tmp_path, batch_size, strided):
+    import onnx
+    import onnxruntime as ort
+
+    from QEfficient.transformers.spd.dflash_tree import gather_tree_parents
+
+    class ParentGather(torch.nn.Module):
+        def forward(self, states, parents):
+            return gather_tree_parents(states, parents)
+
+    torch.manual_seed(216)
+    states = torch.randn(batch_size, 4, 2, 3, 5)
+    if strided:
+        states = states.transpose(-1, -2)
+    parents = torch.tensor([[3, 0, 3]]).expand(batch_size, -1).clone()
+    parents[-1] = torch.tensor([1, 2, 0])
+    expected = torch.stack([states[index, parents[index]] for index in range(batch_size)])
+    torch.testing.assert_close(gather_tree_parents(states, parents), expected, rtol=0, atol=0)
+    path = tmp_path / "parent_gather.onnx"
+    torch.onnx.export(
+        ParentGather(),
+        (states, parents),
+        path,
+        input_names=["states", "parents"],
+        output_names=["selected"],
+        dynamic_axes={name: {0: "batch"} for name in ("states", "parents", "selected")},
+        opset_version=17,
+        dynamo=False,
+    )
+    graph = onnx.load(path)
+    assert not any(node.op_type == "GatherElements" for node in graph.graph.node)
+    assert any(
+        node.op_type == "Gather" and any(attribute.name == "axis" and attribute.i == 0 for attribute in node.attribute)
+        for node in graph.graph.node
+    )
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    actual = session.run(None, {"states": states.numpy(), "parents": parents.numpy()})[0]
+    np.testing.assert_array_equal(actual, expected.numpy())
+    single = session.run(None, {"states": states[:1].numpy(), "parents": parents[:1].numpy()})[0]
+    np.testing.assert_array_equal(single, expected[:1].numpy())
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_dflash_tree_gdn_matches_independent_native_branches(dtype):
+    from QEfficient.blocking.attention_blocking import recurrent_gdn_decode_forward
+    from QEfficient.transformers.spd.dflash_tree import tree_recurrent_gdn
+
+    torch.manual_seed(217)
+    width, depth = 3, 3
+    query = torch.randn(1, depth * width, 2, 4, dtype=dtype)
+    key = torch.randn_like(query)
+    value = torch.randn(1, depth * width, 2, 5, dtype=dtype)
+    decay = -torch.rand(1, depth * width, 2)
+    beta = torch.rand_like(decay)
+    state = torch.randn(1, 2, 4, 5)
+    initial_state = state.clone()
+    parents = torch.tensor([[[0, 0, 0], [0, 0, 0], [0, 1, 2]]])
+    positions = torch.tensor([[40, -1, -1, 41, 41, 41, 42, 42, -1]])
+    actual, retained = tree_recurrent_gdn(query, key, value, decay, beta, state, positions, parents)
+    previous = [state] * width
+    expected = torch.zeros_like(value)
+    for level in range(depth):
+        next_states = []
+        for slot in range(width):
+            node = level * width + slot
+            parent_state = previous[int(parents[0, level, slot])] if level else state
+            output, updated = recurrent_gdn_decode_forward(
+                query[:, node : node + 1],
+                key[:, node : node + 1],
+                value[:, node : node + 1],
+                decay[:, node : node + 1],
+                beta[:, node : node + 1],
+                parent_state,
+            )
+            if positions[0, node] >= 0:
+                expected[:, node : node + 1] = output
+                next_states.append(updated)
+            else:
+                next_states.append(parent_state)
+        previous = next_states
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(retained, initial_state, rtol=0, atol=0)
+    torch.testing.assert_close(state, initial_state, rtol=0, atol=0)
+    changed = value.clone()
+    changed[:, 4] += 7
+    changed_output, _ = tree_recurrent_gdn(query, key, changed, decay, beta, state, positions, parents)
+    unchanged_nodes = [0, 1, 2, 3, 5, 6, 8]
+    torch.testing.assert_close(changed_output[:, unchanged_nodes], actual[:, unchanged_nodes], rtol=0, atol=0)
+    assert not torch.equal(changed_output[:, 7], actual[:, 7])
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_dflash_tree_conv_matches_native_parent_windows(with_bias):
+    from QEfficient.transformers.models.qwen3_5.modeling_qwen3_5 import qeff_torch_causal_conv1d_update
+    from QEfficient.transformers.spd.dflash_tree import tree_causal_conv
+
+    torch.manual_seed(218)
+    width, depth = 3, 3
+    hidden = torch.randn(1, 5, depth * width)
+    state = torch.randn(1, 5, 4)
+    initial_state = state.clone()
+    weight = torch.randn(5, 4)
+    bias = torch.randn(5) if with_bias else None
+    parents = torch.tensor([[[0, 0, 0], [0, 0, 0], [0, 1, 2]]])
+    positions = torch.tensor([[40, -1, -1, 41, 41, 41, 42, 42, -1]])
+    actual, retained = tree_causal_conv(hidden, state, weight, positions, parents, bias)
+    expected = torch.zeros_like(hidden)
+    previous = [state] * width
+    for level in range(depth):
+        next_states = []
+        for slot in range(width):
+            node = level * width + slot
+            parent_state = previous[int(parents[0, level, slot])] if level else state
+            if positions[0, node] >= 0:
+                output, updated = qeff_torch_causal_conv1d_update(
+                    hidden[:, :, node : node + 1],
+                    parent_state,
+                    weight,
+                    positions[:, node : node + 1].unsqueeze(0),
+                    bias,
+                    dflash=True,
+                )
+                expected[:, :, node : node + 1] = output
+                next_states.append(updated)
+            else:
+                next_states.append(parent_state)
+        previous = next_states
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(retained, initial_state, rtol=0, atol=0)
+
+
+def test_dflash_tree_layout_uses_config_and_preserves_bigram_greedy_path():
+    from types import SimpleNamespace
+
+    from QEfficient.generation.dflash_tree_generation import DFlashTreeConfig, build_dflash_tree
+
+    default = DFlashTreeConfig.from_model_config(SimpleNamespace(dflash_config={"block_size": 8, "selector_top_k": 16}))
+    assert default.node_count == 128
+    config = DFlashTreeConfig(4, 3, 3)
+    generator = np.random.default_rng(219)
+    candidates = generator.integers(1, 20, size=(4, 3))
+    candidates[:] = np.arange(1, 13).reshape(4, 3)
+    scores = generator.normal(size=(4, 3)).astype(np.float32)
+    projected = generator.normal(size=(4, 5)).astype(np.float32)
+    predecessor = generator.normal(size=(20, 5)).astype(np.float32)
+    successor = generator.normal(size=(20, 5)).astype(np.float32)
+    tree = build_dflash_tree(0, candidates, scores, projected, predecessor, successor, config)
+    anchor_scores = scores[0] + (predecessor[0] * projected[0]) @ successor[candidates[0]].T
+    previous = int(candidates[0, anchor_scores.argmax()])
+    assert previous != 0
+    for level in range(1, config.block_size):
+        rescored = scores[level] + (predecessor[previous] * projected[level]) @ successor[candidates[level]].T
+        previous = int(candidates[level, rescored.argmax()])
+        assert tree.tokens[level, 0] == previous
+        assert tree.parents[level, 0] == 0
+    mask = tree.ancestor_mask()[0]
+    positions = tree.positions(50)[0]
+    assert positions[0] == 50
+    assert np.all(positions[1:3] == -1)
+    for node in np.flatnonzero(tree.valid.reshape(-1)):
+        assert mask[node, node]
+        assert mask[node, 0]
+        assert mask[node].sum() == node // config.width + 1
+
+
+def test_dflash_tree_accepts_noncontiguous_physical_path():
+    from QEfficient.generation.dflash_tree_generation import DFlashProposalTree, DFlashTreeConfig
+
+    config = DFlashTreeConfig(3, 3, 3)
+    tree = DFlashProposalTree(
+        config,
+        np.array([[7, 0, 0], [9, 10, 0], [11, 0, 12]]),
+        np.array([[0, 0, 0], [0, 0, 0], [0, 0, 1]]),
+        np.array([[True, False, False], [True, True, False], [True, False, True]]),
+    )
+    predictions = np.zeros(config.node_count, dtype=np.int32)
+    predictions[[0, 4, 8]] = [10, 12, 77]
+    path, bonus = tree.accepted_path(predictions)
+    assert path == [0, 4, 8]
+    assert bonus == 77
+    assert tree.positions(100)[0, path].tolist() == [100, 101, 102]
+    assert tree.ancestor_mask()[0, 8].nonzero()[0].tolist() == [0, 4, 8]
+
+
+def test_dflash_tree_attention_never_commits_sibling_kv():
+    from QEfficient.transformers.spd.dflash_tree import tree_attention
+
+    torch.manual_seed(220)
+    query = torch.randn(1, 2, 6, 4)
+    key = torch.randn(1, 1, 6, 4)
+    value = torch.randn_like(key)
+    past_key = torch.randn(1, 1, 8, 4)
+    past_value = torch.randn_like(past_key)
+    positions = torch.tensor([[0, -1, 1, -1, 2, 2]])
+    ancestors = torch.tensor([[[1, 0, 0, 0], [0, 0, 0, 0], [1, 0, 1, 0], [1, 0, 0, 1]]]).bool()
+    output, retained_key, retained_value = tree_attention(
+        query, key, value, positions, past_key, past_value, ancestors, 0.5, 2
+    )
+    torch.testing.assert_close(retained_key[:, :, :1], key[:, :, :1], rtol=0, atol=0)
+    torch.testing.assert_close(retained_value[:, :, :1], value[:, :, :1], rtol=0, atol=0)
+    torch.testing.assert_close(retained_key[:, :, 1:], past_key[:, :, 1:], rtol=0, atol=0)
+    changed = value.clone()
+    changed[:, :, 4] += 11
+    changed_output, _, _ = tree_attention(query, key, changed, positions, past_key, past_value, ancestors, 0.5, 2)
+    torch.testing.assert_close(output[:, :, 5], changed_output[:, :, 5], rtol=0, atol=0)
+    assert not torch.equal(output[:, :, 4], changed_output[:, :, 4])
+    assert torch.count_nonzero(output[:, :, [1, 3]]) == 0
+
+
+def test_dflash_tree_gdn_ort_matches_native_and_preserves_fp32_state(tmp_path):
+    import onnxruntime as ort
+
+    from QEfficient.transformers.spd.dflash_tree import tree_recurrent_gdn
+
+    class TreeKernel(nn.Module):
+        def forward(self, query, key, value, decay, beta, state, positions, parents):
+            return tree_recurrent_gdn(query, key, value, decay, beta, state, positions, parents)
+
+    torch.manual_seed(221)
+    inputs = (
+        torch.randn(1, 9, 2, 4),
+        torch.randn(1, 9, 2, 4),
+        torch.randn(1, 9, 2, 5),
+        -torch.rand(1, 9, 2),
+        torch.rand(1, 9, 2),
+        torch.randn(1, 2, 4, 5),
+        torch.tensor([[40, -1, -1, 41, 41, 41, 42, 42, -1]]),
+        torch.tensor([[[0, 0, 0], [0, 0, 0], [0, 1, 2]]]),
+    )
+    model = TreeKernel().eval()
+    names = ["query", "key", "value", "decay", "beta", "state", "positions", "parents"]
+    path = tmp_path / "dflash-tree-gdn.onnx"
+    torch.onnx.export(
+        model,
+        inputs,
+        path,
+        input_names=names,
+        output_names=["output", "retained_state"],
+        opset_version=17,
+        dynamo=False,
+    )
+    expected, state = model(*inputs)
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    output, retained = session.run(None, {name: tensor.numpy() for name, tensor in zip(names, inputs)})
+    np.testing.assert_allclose(output, expected.numpy(), rtol=1e-5, atol=1e-6)
+    np.testing.assert_array_equal(retained, state.numpy())
+
+
+@pytest.mark.parametrize("accepted", [0, 1, 3])
+def test_dflash_tree_qwen_hybrid_matches_hf_branches_and_commits_only_replay(accepted):
+    from QEfficient import QEFFAutoModelForImageTextToText
+    from QEfficient.generation.dflash_tree_generation import DFlashProposalTree, DFlashTreeConfig
+
+    torch.manual_seed(227)
+    hf_model = make_tiny_qwen3_5_vlm()
+    reference = copy.deepcopy(hf_model).model.language_model
+    qeff = QEFFAutoModelForImageTextToText(hf_model, kv_offload=True, qaic_config={"target_layer_ids": [1, 3]})
+    model = qeff.lang_model.model.language_model
+    model.dflash_chunk_size = 4
+    cache = qeff.model.get_dummy_inputs(kv_offload=True, ctx_len=64)["lang"]["past_key_values"]
+    prompt = torch.tensor([[10, 11, 12, 13, 14]])
+    prefill_ids = torch.cat([prompt, torch.zeros(1, 3, dtype=torch.long)], dim=1)
+    prefill_positions = torch.tensor([[0, 1, 2, 3, 4, -1, -1, -1]])
+    tree = DFlashProposalTree(
+        DFlashTreeConfig(4, 3, 3),
+        np.array([[20, 0, 0], [21, 22, 23], [24, 25, 26], [27, 28, 0]]),
+        np.array([[0, 0, 0], [0, 0, 0], [2, 0, 1], [0, 2, 0]]),
+        np.array([[1, 0, 0], [1, 1, 1], [1, 1, 1], [1, 1, 0]], dtype=bool),
+    )
+    replay_ids = torch.tensor([[15, 16, 17, 0]])
+    replay_positions = torch.arange(5, 9)[None]
+    replay_positions[:, accepted:] = -1
+    history = torch.cat([prompt, replay_ids[:, :accepted]], dim=1)
+    positions = torch.cat([replay_positions, torch.from_numpy(tree.positions(history.shape[1]))], dim=1)
+    with torch.inference_mode():
+        prefill = model(
+            input_ids=prefill_ids,
+            position_ids=prefill_positions,
+            past_key_values=cache,
+            cache_commit=torch.ones(1, dtype=torch.long),
+            use_cache=True,
+        )
+        before = copy.deepcopy(prefill.past_key_values)
+        output = model(
+            input_ids=torch.cat([replay_ids, torch.from_numpy(tree.tokens.reshape(1, -1))], dim=1),
+            position_ids=positions,
+            past_key_values=copy.deepcopy(before),
+            cache_commit=torch.zeros(1, dtype=torch.long),
+            use_cache=True,
+            dflash_tree_mask=torch.from_numpy(tree.ancestor_mask()),
+            dflash_tree_parents=torch.from_numpy(tree.parents[None]),
+        )
+        masks = tree.ancestor_mask()[0]
+        for node in np.flatnonzero(tree.valid.reshape(-1)):
+            chain = torch.from_numpy(tree.tokens.reshape(-1)[np.flatnonzero(masks[node])])[None]
+            expected = reference(input_ids=torch.cat([history, chain], dim=1), use_cache=False)
+            torch.testing.assert_close(
+                output.last_hidden_state[:, 4 + node], expected.last_hidden_state[:, -1], rtol=2e-4, atol=2e-4
+            )
+        committed = model(
+            input_ids=torch.cat([replay_ids, torch.zeros_like(replay_ids)], dim=1),
+            position_ids=torch.cat([replay_positions, torch.full_like(replay_positions, -1)], dim=1),
+            past_key_values=copy.deepcopy(before),
+            cache_commit=torch.ones(1, dtype=torch.long),
+            use_cache=True,
+        )
+        for layer in range(len(before)):
+            torch.testing.assert_close(
+                output.past_key_values[layer], committed.past_key_values[layer], rtol=2e-4, atol=2e-4
+            )
+
+
+def test_dflash_tree_draft_export_is_opt_in_and_compact(tmp_path):
+    import onnx
+    import onnxruntime as ort
+    from transformers import Qwen3Config
+
+    from QEfficient import QEFFAutoModelForCausalLM
+    from QEfficient.transformers.models.dflash2_draft.modeling_dflash2_draft import DFlash2ForCausalLM
+
+    torch.manual_seed(252)
+    config = Qwen3Config(
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        hidden_size=32,
+        intermediate_size=64,
+        vocab_size=64,
+        max_position_embeddings=32,
+        head_dim=16,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=16,
+        dflash_config={
+            "block_size": 4,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "mask_token_id": 63,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+        },
+    )
+    original = DFlash2ForCausalLM(config).eval()
+    for layer in original.model.layers:
+        for conv in (layer.attention_conv, layer.mlp_conv):
+            nn.init.normal_(conv.base_kernel, std=config.initializer_range)
+    options = {"dflash_dlm": True, "dflash_emit_selector_hidden": True, "dflash_target_seq_len": 4}
+    normal = QEFFAutoModelForCausalLM(copy.deepcopy(original), qaic_config=options.copy())
+    tree = QEFFAutoModelForCausalLM(copy.deepcopy(original), qaic_config={**options, "dflash_tree": True})
+    assert _dflash_export_hash(normal) != _dflash_export_hash(tree)
+    assert "dflash_candidate_top_k" not in normal.hash_params
+    assert tree.hash_params["dflash_candidate_top_k"] == 4
+    inputs = {
+        "input_ids": torch.randint(0, 64, (1, 4)),
+        "target_hidden": torch.randn(1, 4, 32),
+        "position_ids": torch.arange(4, 8)[None],
+        "position_ids_target": torch.arange(4)[None],
+        "past_key_values": _make_legacy_past_key_values(config, 1, 8),
+    }
+    with torch.no_grad():
+        expected = normal.model(**inputs)
+    path = tree.export(
+        tmp_path / "compact-draft",
+        prefill_seq_len=4,
+        offload_pt_weights=False,
+        use_onnx_subfunctions=False,
+        dynamo=False,
+    )
+    graph = onnx.load(path)
+    onnx.checker.check_model(graph)
+    assert "logits" not in {output.name for output in graph.graph.output}
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    feed = {name: value.numpy() for name, value in inputs.items() if name != "past_key_values"}
+    for layer, cache in enumerate(inputs["past_key_values"]):
+        feed.update({f"past_{kind}.{layer}": value.numpy() for kind, value in zip(("key", "value"), cache)})
+    feed = {value.name: feed[value.name] for value in session.get_inputs()}
+    actual = dict(zip([value.name for value in session.get_outputs()], session.run(None, feed)))
+    np.testing.assert_array_equal(np.sort(actual["candidate_ids"]), np.sort(expected.logits.topk(4).indices.numpy()))
+    np.testing.assert_allclose(
+        actual["candidate_scores"],
+        np.take_along_axis(expected.logits.numpy(), actual["candidate_ids"], axis=-1),
+        rtol=3e-4,
+        atol=3e-4,
+    )
+    np.testing.assert_allclose(actual["selector_hidden"], expected.hidden_states.numpy(), rtol=3e-4, atol=3e-4)
+    for layer, cache in enumerate(expected.past_key_values):
+        for kind, value in zip(("key", "value"), cache):
+            np.testing.assert_allclose(
+                actual[f"past_{kind}.{layer}_RetainedState"], value.numpy(), rtol=3e-4, atol=3e-4
+            )
+    with pytest.raises(ValueError, match="selector hidden"):
+        QEFFAutoModelForCausalLM(copy.deepcopy(original), qaic_config={"dflash_dlm": True, "dflash_tree": True})
+
+
+def test_dflash_tree_candidate_onnx_matches_full_logits_and_stable_ties():
+    import onnx
+    import onnxruntime as ort
+    from onnx import TensorProto, helper
+
+    from QEfficient.transformers.spd.dflash_tree_onnx import compact_dflash_candidates
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("Identity", ["input"], ["logits"]),
+            helper.make_node("Identity", ["features"], ["selector_hidden"]),
+        ],
+        "candidates",
+        [
+            helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 4, 32]),
+            helper.make_tensor_value_info("features", TensorProto.FLOAT, [1, 4, 8]),
+        ],
+        [
+            helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 4, 32]),
+            helper.make_tensor_value_info("selector_hidden", TensorProto.FLOAT, [1, 4, 8]),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    compact = compact_dflash_candidates(model, 3)
+    onnx.checker.check_model(compact)
+    assert [output.name for output in model.graph.output] == ["logits", "selector_hidden"]
+    assert "logits" not in [output.name for output in compact.graph.output]
+    session = ort.InferenceSession(compact.SerializeToString(), providers=["CPUExecutionProvider"])
+    logits = np.random.default_rng(229).standard_normal((1, 4, 32)).astype(np.float32)
+    logits[0, 0, [4, 9, 12]] = 100
+    features = np.zeros((1, 4, 8), dtype=np.float32)
+    ids, scores, actual_features = session.run(None, {"input": logits, "features": features})
+    expected = np.argsort(-logits, axis=-1, kind="stable")[..., :3]
+    np.testing.assert_array_equal(ids, expected)
+    np.testing.assert_array_equal(scores, np.take_along_axis(logits, expected, axis=-1))
+    np.testing.assert_array_equal(actual_features, features)
+
+
+def _make_tiny_dflash_tree_target(tmp_path, enabled=True):
+    from safetensors.torch import save_file
+    from transformers import Qwen3Config
+
+    from QEfficient import QEFFAutoModelForImageTextToText
+
+    checkpoint = tmp_path / "tree-draft"
+    if not checkpoint.exists():
+        checkpoint.mkdir()
+        Qwen3Config(dflash_config={"block_size": 4, "selector_top_k": 3, "target_layer_ids": [1, 3]}).save_pretrained(
+            checkpoint
+        )
+        save_file(
+            {"fc.weight": torch.randn(32, 64), "hidden_norm.weight": torch.ones(32)}, checkpoint / "model.safetensors"
+        )
+    return QEFFAutoModelForImageTextToText(
+        make_tiny_qwen3_5_vlm(),
+        kv_offload=True,
+        qaic_config={"dflash2_checkpoint": str(checkpoint), "dflash_tree": enabled, "dflash_tree_prefill": 8},
+    )
+
+
+def test_dflash_tree_target_opt_in_hash_shapes_and_prefill_parity(tmp_path):
+    torch.manual_seed(231)
+    tree = _make_tiny_dflash_tree_target(tmp_path)
+    torch.manual_seed(231)
+    normal = _make_tiny_dflash_tree_target(tmp_path, enabled=False)
+    normal.model.load_state_dict(tree.model.state_dict())
+    assert "dflash_tree_protocol" not in normal.lang_model.hash_params
+    assert tree.lang_model.hash_params["dflash_tree_nodes"] == 12
+    assert tree.lang_model.hash_params["dflash_tree_width"] == 3
+    inputs = tree.model.get_dummy_inputs(kv_offload=True, ctx_len=64)["lang"]
+    inputs["input_ids"] = torch.arange(10, 18)[None]
+    inputs["position_ids"] = torch.arange(8)[None, None].repeat(4, 1, 1)
+    inputs["num_logits_to_keep"] = torch.zeros(4, 1, dtype=torch.long)
+    inputs["cache_commit"].fill_(1)
+    with torch.inference_mode():
+        actual = tree.lang_model.model(**copy.deepcopy(inputs))
+        expected = normal.lang_model.model(
+            **{name: copy.deepcopy(value) for name, value in inputs.items() if not name.startswith("dflash_tree")}
+        )
+    torch.testing.assert_close(actual[0][:, :4], expected[0], rtol=0, atol=0)
+    torch.testing.assert_close(actual[3][:, :8], expected[3], rtol=2e-4, atol=2e-4)
+    torch.testing.assert_close(actual[4], expected[4], rtol=2e-4, atol=2e-4)
+
+
+def test_dflash_tree_hybrid_export_ort_matches_prefill_and_replay(tmp_path):
+    import onnx
+    import onnxruntime as ort
+
+    torch.manual_seed(233)
+    qeff = _make_tiny_dflash_tree_target(tmp_path)
+    qeff.export(export_dir=tmp_path / "onnx", skip_vision=True, offload_pt_weights=False, dynamo=False, ctx_len=64)
+    graph = onnx.load(qeff.lang_model.onnx_path)
+    assert not any(node.op_type == "If" for node in graph.graph.node)
+    session = ort.InferenceSession(str(qeff.lang_model.onnx_path), providers=["CPUExecutionProvider"])
+    names = {item.name for item in session.get_inputs()}
+    inputs = qeff.model.get_dummy_inputs(kv_offload=True, ctx_len=64)["lang"]
+    initial_cache = copy.deepcopy(inputs["past_key_values"])
+
+    def run_and_check(values):
+        feed = {name: value.numpy() for name, value in values.items() if name in names}
+        for layer, states in enumerate(values["past_key_values"]):
+            keys = qeff.lang_model.model.get_onnx_past_key_value_names(layer)
+            feed.update({name: tensor.numpy() for name, tensor in zip(keys, states) if name in names})
+        with torch.inference_mode():
+            expected = qeff.lang_model.model(**copy.deepcopy(values))
+        outputs = session.run(None, feed)
+        np.testing.assert_array_equal(outputs[0], expected[0].numpy())
+        np.testing.assert_allclose(outputs[3], expected[3].numpy(), rtol=2e-4, atol=2e-4)
+        for actual_state, expected_state in zip(outputs[4:], [state for layer in expected[4] for state in layer]):
+            np.testing.assert_allclose(actual_state, expected_state.numpy(), rtol=2e-4, atol=2e-4)
+        return expected[4]
+
+    inputs["input_ids"] = torch.arange(10, 18)[None]
+    inputs["position_ids"] = torch.arange(8)[None, None].repeat(4, 1, 1)
+    inputs["cache_commit"].fill_(1)
+    committed = run_and_check(inputs)
+    for replay_count in (0, 1, 4):
+        inputs = qeff.model.get_dummy_inputs(kv_offload=True, ctx_len=64)["lang"]
+        inputs["input_ids"] = torch.arange(20, 36)[None]
+        inputs["position_ids"][:, :, :4] = -1
+        inputs["position_ids"][:, :, :replay_count] = torch.arange(8, 8 + replay_count)
+        tree_positions = inputs["position_ids"][:, :, 4:]
+        inputs["position_ids"][:, :, 4:] = torch.where(tree_positions >= 0, tree_positions + 4 + replay_count, -1)
+        inputs["past_key_values"] = copy.deepcopy(committed)
+        run_and_check(inputs)
+    specs, _ = qeff.model.get_specializations(
+        batch_size=1, prefill_seq_len=8, ctx_len=64, kv_offload=True, height=56, width=56
+    )
+    assert [spec["seq_len"] for spec in specs["lang"]] == [8, 16]
+    assert all("num_logits_to_keep" not in spec for spec in specs["lang"])
+    assert all(torch.count_nonzero(state) == 0 for layer in initial_cache for state in layer)
+
+
+def test_dflash_tree_session_loop_matches_hf_greedy_with_branching(tmp_path):
+    from types import SimpleNamespace
+
+    import onnxruntime as ort
+
+    from QEfficient.generation.dflash_tree_generation import DFlashTreeConfig, run_dflash_tree_sessions
+
+    torch.manual_seed(247)
+    qeff = _make_tiny_dflash_tree_target(tmp_path)
+    reference = make_tiny_qwen3_5_vlm()
+    reference.load_state_dict(qeff.model.state_dict(), strict=False)
+    prompt = np.array([[10, 11, 12, 13, 14]], dtype=np.int64)
+    with torch.inference_mode():
+        expected = reference.generate(
+            torch.from_numpy(prompt), max_new_tokens=16, do_sample=False, eos_token_id=None, pad_token_id=0
+        )[0, prompt.shape[1] :].tolist()
+    assert reference.config.image_token_id not in expected
+    qeff.export(export_dir=tmp_path / "onnx", skip_vision=True, offload_pt_weights=False, dynamo=False, ctx_len=64)
+    session = ort.InferenceSession(str(qeff.lang_model.onnx_path), providers=["CPUExecutionProvider"])
+    dummy = qeff.model.get_dummy_inputs(kv_offload=True, ctx_len=64)["lang"]
+    cache_inputs = {}
+    for layer, states in enumerate(dummy["past_key_values"]):
+        cache_inputs.update(
+            {
+                name: value.numpy()
+                for name, value in zip(qeff.lang_model.model.get_onnx_past_key_value_names(layer), states)
+            }
+        )
+
+    class TargetSession:
+        def __init__(self):
+            self.input_names = [value.name for value in session.get_inputs()]
+            self.binding_index_map = {name: index for index, name in enumerate(self.input_names)}
+            self.bindings = [
+                SimpleNamespace(
+                    dims=(0,)
+                    if name == "image_idx"
+                    else dummy[name].shape
+                    if name in dummy
+                    else cache_inputs[name].shape,
+                    type="int64" if name in {"image_idx", "cache_commit"} else "float32",
+                )
+                for name in self.input_names
+            ]
+            self.aic_to_np_dtype_mapping = {"int64": np.int64, "float32": np.float32}
+            self.cache = {name: value.copy() for name, value in cache_inputs.items()}
+
+        def run(self, inputs):
+            assert inputs["image_idx"].shape == (1, 1)
+            feed = {name: value for name, value in {**self.cache, **inputs}.items() if name in self.input_names}
+            output = dict(zip([value.name for value in session.get_outputs()], session.run(None, feed)))
+            self.cache.update({name: output[f"{name}_RetainedState"] for name in cache_inputs})
+            return output
+
+    class DraftSession:
+        def __init__(self):
+            self.bindings = [SimpleNamespace(dims=(1, 4, 32))]
+            self.binding_index_map = {"target_hidden": 0}
+
+        def run(self, inputs):
+            positions = inputs["position_ids_target"][0]
+            valid = positions[positions >= 0]
+            assert (np.diff(valid) == 1).all()
+            candidates = np.tile(np.array([100, 101, 102]), (1, 4, 1))
+            for position in range(4):
+                index = int(inputs["position_ids"][0, position]) - prompt.shape[1]
+                candidates[0, position, 2] = expected[index] if index < len(expected) else 103
+            return {
+                "candidate_ids": candidates,
+                "candidate_scores": np.tile(np.array([3, 2, 1], dtype=np.float32), (1, 4, 1)),
+                "selector_hidden": np.zeros((1, 4, 8), dtype=np.float32),
+            }
+
+    selector = SimpleNamespace(top_k=3, predecessor=np.zeros((VOCAB_SIZE, 8)), successor=np.zeros((VOCAB_SIZE, 8)))
+    results = []
+    for greedy in (False, True):
+        metrics = run_dflash_tree_sessions(
+            prompt,
+            target=TargetSession(),
+            draft=DraftSession(),
+            selector=selector,
+            config=DFlashTreeConfig(4, 3, 3),
+            prefill_length=8,
+            context_length=64,
+            mask_token_id=0,
+            hidden_size=32,
+            generation_length=16,
+            greedy=greedy,
+        )
+        assert metrics.generated_ids == expected
+        results.append(metrics)
+    assert results[0].total_accepted_tokens > 0
+    assert results[0].tree_node_capacity == 12
+    assert results[0].draft_call_count > 0
+    assert results[1].total_accepted_tokens == 0
+
+
+def test_dflash_tree_compile_retains_fp32_states_and_independent_replay_width(tmp_path, monkeypatch):
+    import yaml
+
+    torch.manual_seed(251)
+    qeff = _make_tiny_dflash_tree_target(tmp_path)
+    captured = {}
+
+    def compile_mock(**options):
+        captured.update(options)
+        return tmp_path / "qpc"
+
+    monkeypatch.setattr(qeff.lang_model, "_compile", compile_mock)
+    qeff.compile(
+        compile_dir=tmp_path / "compile",
+        batch_size=1,
+        prefill_seq_len=8,
+        ctx_len=64,
+        num_cores=8,
+        num_devices=4,
+        height=56,
+        width=56,
+        skip_vision=True,
+        mxfp6_matmul=True,
+        mxint8_kv_cache=True,
+        dynamo=False,
+        offload_pt_weights=False,
+    )
+    assert [spec["seq_len"] for spec in captured["specializations"]] == [8, 16]
+    for layer in (0, 2):
+        for kind in ("conv_state", "recurrent_state"):
+            assert captured["custom_io"][f"{kind}.{layer}"] == "float"
+            assert captured["custom_io"][f"{kind}.{layer}_RetainedState"] == "float"
+    assert captured["custom_io"]["past_key.1"] == "mxint8"
+    with open(captured["node_precision_info"]) as source:
+        npi = yaml.safe_load(source)
+    assert any("linear_attn" in name for name in npi["FP32NodeInstanceNames"])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dflash_tree_cli_is_explicit_and_off_by_default(monkeypatch, enabled):
+    import sys
+
+    from examples.performance.dflash import utils
+
+    monkeypatch.setitem(sys.modules, "utils", utils)
+    from examples.performance.dflash.basic_inference_text import parse_args
+
+    arguments = ["dflash", "--model_name", "Qwen3.8-27B"]
+    if enabled:
+        arguments.extend(["--tree", "--tree-width", "3"])
+    monkeypatch.setattr("sys.argv", arguments)
+    args = parse_args()
+    assert args.tree is enabled
+    assert args.tree_width == (3 if enabled else None)
