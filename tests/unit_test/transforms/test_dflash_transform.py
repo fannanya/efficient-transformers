@@ -2212,6 +2212,8 @@ def test_dflash_tree_target_opt_in_hash_shapes_and_prefill_parity(tmp_path):
     torch.testing.assert_close(actual[0][:, :4], expected[0], rtol=0, atol=0)
     torch.testing.assert_close(actual[3][:, :8], expected[3], rtol=2e-4, atol=2e-4)
     torch.testing.assert_close(actual[4], expected[4], rtol=2e-4, atol=2e-4)
+    with pytest.raises(ValueError, match="flat ONNX"):
+        tree.export(export_dir=tmp_path / "unsupported-subfunctions", skip_vision=True, use_onnx_subfunctions=True)
 
 
 def test_dflash_tree_hybrid_export_ort_matches_prefill_and_replay(tmp_path):
@@ -2358,6 +2360,66 @@ def test_dflash_tree_session_loop_matches_hf_greedy_with_branching(tmp_path):
     assert results[0].tree_node_capacity == 12
     assert results[0].draft_call_count > 0
     assert results[1].total_accepted_tokens == 0
+    invalid = TargetSession()
+    invalid.bindings[invalid.binding_index_map["conv_state.0"]].type = "float16"
+    invalid.aic_to_np_dtype_mapping["float16"] = np.float16
+    with pytest.raises(ValueError, match="convolution and Gated-DeltaNet"):
+        run_dflash_tree_sessions(
+            prompt,
+            target=invalid,
+            draft=DraftSession(),
+            selector=selector,
+            config=DFlashTreeConfig(4, 3, 3),
+            prefill_length=8,
+            context_length=64,
+            mask_token_id=0,
+            hidden_size=32,
+            generation_length=1,
+            greedy=True,
+        )
+
+
+def test_dflash_tree_precision_keeps_projection_boundaries_without_rounding_state(tmp_path):
+    import onnx
+    import yaml
+    from onnx import TensorProto, helper, numpy_helper
+
+    from QEfficient.transformers.spd.dflash_tree_onnx import generate_dflash_tree_npi
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("Transpose", ["weight"], ["weight_layout"], name="linear_attn/weight_layout", perm=[1, 0]),
+            helper.make_node("MatMul", ["hidden", "weight_layout"], ["projection"], name="linear_attn/in_proj_qkv"),
+            helper.make_node(
+                "Reshape", ["projection", "query_shape"], ["query_layout"], name="linear_attn/query_layout"
+            ),
+            helper.make_node(
+                "Reshape", ["recurrent_state.0", "state_shape"], ["state_layout"], name="linear_attn/state_layout"
+            ),
+            helper.make_node("MatMul", ["query_layout", "state_layout"], ["state_math"], name="linear_attn/state_math"),
+            helper.make_node("Reshape", ["state_math", "query_shape"], ["result"], name="linear_attn/result_layout"),
+        ],
+        "precision_boundaries",
+        [
+            helper.make_tensor_value_info("hidden", TensorProto.FLOAT, [1, 1, 4]),
+            helper.make_tensor_value_info("recurrent_state.0", TensorProto.FLOAT, [1, 4, 4]),
+        ],
+        [helper.make_tensor_value_info("result", TensorProto.FLOAT, [1, 1, 4])],
+        [
+            numpy_helper.from_array(np.eye(4, dtype=np.float32), "weight"),
+            numpy_helper.from_array(np.array([1, 1, 4], dtype=np.int64), "query_shape"),
+            numpy_helper.from_array(np.array([1, 4, 4], dtype=np.int64), "state_shape"),
+        ],
+    )
+    path = tmp_path / "precision_boundaries.onnx"
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), path)
+    with open(generate_dflash_tree_npi(path)) as source:
+        precision = yaml.safe_load(source)
+    fp32 = set(precision["FP32NodeInstanceNames"])
+    fp16 = set(precision["FP16NodeInstanceNames"])
+    assert "projection" in fp16
+    assert {"projection", "weight_layout", "query_layout"}.isdisjoint(fp32)
+    assert {"state_layout", "state_math", "result"} <= fp32
 
 
 def test_dflash_tree_compile_retains_fp32_states_and_independent_replay_width(tmp_path, monkeypatch):

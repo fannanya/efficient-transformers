@@ -180,10 +180,10 @@ def run_dflash_tree_sessions(
     if tuple(parent_binding.dims[1:]) != (config.block_size, config.width):
         raise ValueError("Tree target QPC parent layout does not match checkpoint-derived dimensions.")
     for name in target_names:
-        if name.startswith("recurrent_state."):
+        if name.startswith(("conv_state.", "recurrent_state.")):
             binding = target.bindings[target.binding_index_map[name]]
             if np.dtype(target.aic_to_np_dtype_mapping[binding.type]) != np.dtype(np.float32):
-                raise ValueError("Experimental tree QPCs require FP32 retained Gated-DeltaNet states.")
+                raise ValueError("Experimental tree QPCs require FP32 retained convolution and Gated-DeltaNet states.")
     if max_iterations is not None and max_iterations < 1:
         raise ValueError("max_iterations must be positive.")
     if not greedy and selector.top_k != config.top_k:

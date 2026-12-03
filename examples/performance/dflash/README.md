@@ -30,8 +30,9 @@ Tree verification is opt-in with `--tree`; omitting it preserves the existing
 normal inference path and QPC output contracts. This implementation currently
 supports a dense `qwen3_5` hybrid target paired with a DFlash2 draft, batch one,
 and one target QPC owning all retained state. Continuous batching, context-length
-blocking, layerwise export, and separate prefill/verification target QPCs are not
-supported in tree mode.
+blocking, layerwise export, ONNX subfunctions, and separate prefill/verification
+target QPCs are not supported in tree mode. The target requires flat ONNX export
+so that recurrent-state precision boundaries can be identified.
 
 Qwen's linear-attention layers retain convolution history and Gated-DeltaNet
 state, not just attention KV. Compacting attention KV cannot restore these states
@@ -47,6 +48,12 @@ reduce it. With block size 8 and K=16, the graph has 128 physical tree slots
 of 128. The verification input is therefore 136 positions, not 128 replay
 tokens. Retained convolution and recurrent state use FP32 in tree mode; attention
 KV can still use MXINT8. Do not pass `recurrent_state_dtype` for a tree compile.
+The generated precision policy explicitly keeps constant-weight Gated-DeltaNet
+projection outputs in FP16 while preserving FP32 state arithmetic and
+state-dependent layouts. This avoids forcing large projection weights into
+FP32; it does not reduce retained-state precision. Re-export and recompile
+older tree artifacts to use the `transient_depth_block_gather_projection_boundaries_v4`
+export protocol. Runtime rejects FP16 convolution or recurrent-state bindings.
 
 Compile both sides explicitly before running the tree example:
 
@@ -111,15 +118,24 @@ decode rate, tree acceptance measurement, or full HumanEval result. Pure device
 compute timing is unavailable: the installed SDK returned zero profiling
 samples, so its zero counters are not reported as latencies.
 
-Regression validation for this implementation: 225 DFlash transform tests and
+Regression validation for this implementation: 226 DFlash transform tests and
 154 focused EAGLE-4, DFlash2 and normal Qwen hybrid quickchecks passed on CPU/ORT.
 A reduced four-layer hybrid QPC also matched ORT's valid-node predictions for
-prefill and replay lengths 0, 1 and 4 on AI100, with FP32 retained linear states.
+prefill and replay lengths 0, 1 and 4 on AI100 under the projection-boundary
+precision policy, with FP32 retained linear states. With no accepted-prefix
+replay, all canonical cache arrays remain exactly unchanged on device.
 This reduced device check does not establish full 27B model parity. ORT currently
 emits internal shape-allocation warnings for the two shape-specialized branches;
 numerical parity is tested despite those warnings. Use local compiler scratch
 (`TMPDIR`) on a filesystem supporting `fallocate`; NFS scratch can fail before
 QPC generation even when ample disk space is available.
+
+The first full-target retry with broad FP32 layout annotations failed compiler
+virtual-address planning: about 20.6 GB of static weights exceeded the effective
+3.625 GB per-core limit. A new full 4-device × 8-core build with explicit FP16
+projection boundaries is pending as of December 2, 2026. The reduced-model check
+does not prove that the full graph fits. Full-target HumanEval tree acceptance,
+greedy parity and committed-token throughput remain unmeasured.
 
 ### Single prompt
 

@@ -64,21 +64,82 @@ def generate_dflash_tree_npi(onnx_path):
     model = onnx.load(path, load_external_data=False)
     inferred = onnx.shape_inference.infer_shapes(model)
     names = []
+    projections = []
+    layout_ops = {
+        "Cast",
+        "Concat",
+        "Expand",
+        "Gather",
+        "Identity",
+        "Reshape",
+        "Slice",
+        "Split",
+        "Squeeze",
+        "Tile",
+        "Transpose",
+        "Unsqueeze",
+        "Where",
+    }
+    arithmetic_ops = {
+        "Abs",
+        "Add",
+        "Div",
+        "Exp",
+        "Log",
+        "MatMul",
+        "Max",
+        "Min",
+        "Mul",
+        "Neg",
+        "Pow",
+        "Reciprocal",
+        "ReduceMean",
+        "ReduceSum",
+        "Sigmoid",
+        "Softplus",
+        "Sqrt",
+        "Sub",
+        "Tanh",
+    }
 
     def visit(graph, in_gdn=False):
         types = {
             value.name: value.type.tensor_type.elem_type for value in (*graph.input, *graph.output, *graph.value_info)
         }
-        weights = {value.name for value in graph.initializer}
+        parameters = {value.name for value in graph.initializer}
+        precise_values = {
+            value.name for value in graph.input if value.name.startswith(("conv_state.", "recurrent_state."))
+        }
         for node in graph.node:
             gdn = in_gdn or "linear_attn" in node.name
-            projection = node.op_type == "MatMul" and len(node.input) > 1 and node.input[1] in weights
-            precise = (gdn and not projection and node.op_type != "Conv") or node.op_type in {
-                "CustomRMSNorm",
-                "Softmax",
-            }
+            projection = (
+                node.op_type == "MatMul"
+                and len(node.input) > 1
+                and node.input[1] in parameters
+                and node.input[0] not in parameters
+            )
+            parameter_output = (
+                node.op_type == "Constant"
+                or node.input
+                and all(value in parameters for value in node.input if value)
+                or node.op_type in layout_ops - {"Concat", "Gather", "Where"}
+                and node.input
+                and node.input[0] in parameters
+            )
+            if parameter_output:
+                parameters.update(node.output)
+            floating = [output for output in node.output if types.get(output) == TensorProto.FLOAT]
+            precise = node.op_type in {"CustomRMSNorm", "Softmax"} or (
+                gdn
+                and not projection
+                and node.op_type != "Conv"
+                and (node.op_type in arithmetic_ops or any(value in precise_values for value in node.input))
+            )
+            if gdn and projection:
+                projections.extend(floating)
             if precise:
-                names.extend(output for output in node.output if types.get(output) == TensorProto.FLOAT)
+                names.extend(floating)
+                precise_values.update(floating)
             for attribute in node.attribute:
                 if attribute.type == onnx.AttributeProto.GRAPH:
                     visit(attribute.g, gdn)
@@ -87,7 +148,15 @@ def generate_dflash_tree_npi(onnx_path):
     if not names:
         raise ValueError("Tree export has no identifiable FP32 recurrent computation; refusing an unsafe compile.")
     output = path.with_name(f"{path.stem}_tree_npi.yaml")
-    output.write_text(yaml.safe_dump({"FP32NodeInstanceNames": list(dict.fromkeys(names))}, sort_keys=False))
+    output.write_text(
+        yaml.safe_dump(
+            {
+                "FP32NodeInstanceNames": list(dict.fromkeys(names)),
+                "FP16NodeInstanceNames": list(dict.fromkeys(projections)),
+            },
+            sort_keys=False,
+        )
+    )
     return str(output)
 
 

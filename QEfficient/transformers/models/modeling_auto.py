@@ -1877,7 +1877,7 @@ class _QEffAutoModelForImageTextToTextDualQPC:
                     ]
                     text_model = self.model.model.language_model
                     self.lang_model.hash_params["dflash_tree_protocol"] = (
-                        "transient_depth_block_gather_replay_shapes_v3"
+                        "transient_depth_block_gather_projection_boundaries_v4"
                     )
                     self.lang_model.hash_params["dflash_tree_width"] = text_model.dflash_tree_width
                     self.lang_model.hash_params["dflash_tree_nodes"] = text_model.dflash_tree_nodes
@@ -2032,6 +2032,12 @@ class _QEffAutoModelForImageTextToTextDualQPC:
             A list containing the paths to the generated ONNX graph files for both components.
         """
         layerwise_cache_probe = kwargs.pop("_layerwise_cache_probe", False)
+        if getattr(self.lang_model, "hash_params", {}).get("dflash_tree_protocol") and (
+            layerwise or use_onnx_subfunctions
+        ):
+            raise ValueError(
+                "Tree targets require flat ONNX export without layerwise splitting for recurrent-state precision boundaries."
+            )
         reject_legacy_moe_prefill_packed_chunk_size(kwargs)
         if layerwise:
             return self._run_layerwise_export(
