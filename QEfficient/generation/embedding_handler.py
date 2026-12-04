@@ -23,7 +23,9 @@ from transformers import AutoImageProcessor, AutoTokenizer
 
 from QEfficient.generation.cloud_infer import QAICInferenceSession
 from QEfficient.utils import constants
-from QEfficient.utils.logging_utils import logger
+from QEfficient.utils.logging_utils import QEFFLogger
+
+logger = QEFFLogger.get_logger("INFRA")
 
 
 class VisionHandler:
@@ -81,12 +83,44 @@ class VisionHandler:
         """
         return self._vision_session is not None and self._processor is not None
 
+    @staticmethod
+    def _load_image(image_source: Any) -> Image.Image:
+        if isinstance(image_source, Image.Image):
+            return image_source.convert("RGB")
+        if isinstance(image_source, str) and image_source.startswith(("http://", "https://")):
+            response = requests.get(image_source, stream=True)
+            response.raise_for_status()
+            return Image.open(BytesIO(response.content)).convert("RGB")
+        return Image.open(image_source).convert("RGB")
+
+    def _cast_vision_inputs(self, vision_inputs: Dict[str, np.ndarray], keys: set) -> None:
+        """
+        Cast the given vision_inputs entries to the dtype the vision session's
+        compiled binding actually expects, in place.
+
+        The pixel_values/image_masks bindings are exported at the model's
+        configured torch_dtype, which may be real float16 or bfloat16. numpy has
+        no native bfloat16, so a bfloat16 binding is carried on the host as a
+        float16-sized byte buffer holding real bfloat16 bit patterns; numerically
+        casting with `.astype(np.float16)` would instead produce IEEE float16
+        values and corrupt the buffer once its raw bytes are shipped to the device.
+        """
+        for k in keys:
+            if k not in vision_inputs:
+                continue
+            if self._vision_session is not None and self._vision_session.binding_is_bfloat16(k):
+                vision_inputs[k] = (
+                    torch.from_numpy(vision_inputs[k]).to(torch.bfloat16).view(torch.int16).numpy().view(np.float16)
+                )
+            else:
+                vision_inputs[k] = vision_inputs[k].astype(np.float16)
+
     def prepare_internVL_inputs(self, img_url: str, prompt: str) -> Dict[str, np.ndarray]:
         """
         Prepare inputs for InternVL model
 
         Args:
-            image_url: URL or path to image
+            image_url: URL, path, or PIL image
             prompt: Text query to process with image
         """
         if not self._tokenizer:
@@ -94,8 +128,7 @@ class VisionHandler:
         pixel_values = []
         num_patches_list = []
         questions = []
-        img = requests.get(img_url, stream=True)
-        image = Image.open(BytesIO(img.content)).convert("RGB")
+        image = self._load_image(img_url)
 
         if self._image_height and self._image_width:
             image = image.resize((self._image_height, self._image_width))
@@ -134,11 +167,7 @@ class VisionHandler:
             }:
                 vision_inputs[k] = np.array(v)
 
-        # Convert specific inputs to float16
-        vision_inputs_fp16 = {"pixel_values", "image_masks"}
-        for k in vision_inputs_fp16:
-            if k in vision_inputs:
-                vision_inputs[k] = vision_inputs[k].astype("float16")
+        self._cast_vision_inputs(vision_inputs, constants.VISION_FP16_INPUTS)
 
         lang_inputs = {k: v for k, v in inputs.items() if k not in vision_inputs}
 
@@ -148,7 +177,7 @@ class VisionHandler:
         """
         Download and preprocess image into model inputs
         Args:
-            image_url: URL or path to image
+            image_url: URL, path, or PIL image
             query: Text query to process with image
         Returns:
             Dictionary of vision model inputs
@@ -156,15 +185,11 @@ class VisionHandler:
             ValueError: If vision handler is not properly initialized
             RuntimeError: If image processing fails
         """
-        if not self.is_available():
-            raise ValueError("Vision handler not properly initialized. Need both vision_session and processor.")
+        if self._processor is None:
+            raise ValueError("A processor is required to prepare vision inputs.")
 
         try:
-            # Download image
-            if image_url.startswith(("http://", "https://")):
-                image = Image.open(requests.get(image_url, stream=True).raw)
-            else:
-                image = Image.open(image_url)
+            image = self._load_image(image_url)
             image = image.resize((constants.MOLMO_IMAGE_HEIGHT, constants.MOLMO_IMAGE_WIDTH))
             inputs = self._processor.process(images=[image], text=query)
             inputs = {k: v.unsqueeze(0) for k, v in inputs.items()}
@@ -187,11 +212,7 @@ class VisionHandler:
                 }:
                     vision_inputs[k] = np.array(v)
 
-            # Convert specific inputs to float16
-            vision_inputs_fp16 = {"pixel_values", "image_masks"}
-            for k in vision_inputs_fp16:
-                if k in vision_inputs:
-                    vision_inputs[k] = vision_inputs[k].astype("float16")
+            self._cast_vision_inputs(vision_inputs, constants.VISION_FP16_INPUTS)
 
             lang_inputs = {k: v for k, v in inputs.items() if k not in vision_inputs}
 
@@ -204,7 +225,7 @@ class VisionHandler:
         Download and preprocess image into model inputs
 
         Args:
-            image_url: URL or path to image
+            image_url: URL, path, or PIL image
             query: Text query to process with image
             prefill_seq_len: Padded sequence length for language model
 
@@ -215,15 +236,11 @@ class VisionHandler:
             ValueError: If vision handler is not properly initialized
             RuntimeError: If image processing fails
         """
-        if not self.is_available():
-            raise ValueError("Vision handler not properly initialized. Need both vision_session and processor.")
+        if self._processor is None:
+            raise ValueError("A processor is required to prepare vision inputs.")
 
         try:
-            # Download image
-            if image_url.startswith(("http://", "https://")):
-                image = Image.open(requests.get(image_url, stream=True).raw)
-            else:
-                image = Image.open(image_url)
+            image = self._load_image(image_url)
 
             if self._image_height and self._image_width:
                 image = image.resize((self._image_width, self._image_height))
@@ -235,27 +252,59 @@ class VisionHandler:
                     image = image.resize(
                         (constants.GRANITEVISION_IMG_SIZE_HEIGHT, constants.GRANITEVISION_IMG_SIZE_WIDTH)
                     )
+            model_type = getattr(getattr(self._qeff_model, "model", None).config, "model_type", "")
+
+            # Gemma4 expects the processor-rendered prompt with the image placeholder ahead of user text.
+            is_gemma4 = (
+                hasattr(self._qeff_model.model.config, "model_type")
+                and self._qeff_model.model.config.model_type == "gemma4"
+            )
+            is_kimi_k25 = model_type == "kimi_k25"
 
             # Prepare conversation format
             conversation = [
                 {
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": query},
-                        {"type": "image"},
-                    ],
+                    "content": (
+                        [{"type": "image_url", "image_url": image}, {"type": "text", "text": query}]
+                        if is_kimi_k25
+                        else [{"type": "image"}, {"type": "text", "text": query}]
+                        if is_gemma4
+                        else [{"type": "text", "text": query}, {"type": "image"}]
+                    ),
                 },
             ]
 
             # Apply chat template
-            prompt = self._processor.apply_chat_template(conversation, add_generation_prompt=True)
+            if is_kimi_k25:
+                inputs = self._processor(
+                    messages=conversation,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                    return_tensors="pt",
+                )
+            elif is_gemma4:
+                prompt = self._processor.apply_chat_template(
+                    conversation,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+                inputs = self._processor(images=image, text=prompt, return_tensors="pt")
+            else:
+                prompt = self._processor.apply_chat_template(
+                    conversation,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                inputs = self._processor(images=image, text=prompt, return_tensors="pt")
 
-            # Process image and text
-            inputs = self._processor(images=image, text=prompt, return_tensors="pt")
-            if hasattr(self._qeff_model.model.config, "model_type") and self._qeff_model.model.config.model_type in {
+            if model_type in {
                 "qwen2_5_vl",
                 "qwen3_vl_moe",
                 "qwen3_vl",
+                "qwen3_5",
+                "qwen3_5_moe",
             }:
                 inputs = self._qeff_model.model.prepare_inputs_for_generation(
                     inputs=inputs, prefill_seq_len=prefill_seq_len, batch_size=inputs["input_ids"].shape[0]
@@ -270,6 +319,7 @@ class VisionHandler:
             for k, v in inputs.items():
                 if k in {
                     "pixel_values",
+                    "image_position_ids",
                     "image_masks",
                     "image_input_idx",
                     "valid_idx",
@@ -278,11 +328,14 @@ class VisionHandler:
                 }:
                     vision_inputs[k] = np.array(v)
 
-            # Convert specific inputs to float16
-            vision_inputs_fp16 = {"pixel_values", "image_masks"}
-            for k in vision_inputs_fp16:
-                if k in vision_inputs:
-                    vision_inputs[k] = vision_inputs[k].astype("float16")
+            if is_kimi_k25:
+                grid_thws = inputs.get("grid_thws")
+                if grid_thws is None:
+                    raise ValueError("Kimi-K2.5 processor output must include grid_thws for vision export.")
+                vision_inputs["h_shape"] = np.ones(int(grid_thws[0, 1].item()), dtype=np.int64)
+                vision_inputs["w_shape"] = np.ones(int(grid_thws[0, 2].item()), dtype=np.int64)
+
+            self._cast_vision_inputs(vision_inputs, constants.VISION_FP16_INPUTS)
 
             lang_inputs = {k: v for k, v in inputs.items() if k not in vision_inputs}
 
@@ -321,7 +374,17 @@ class VisionHandler:
             self._vision_session.activate()
 
             # Run inference
-            vision_outputs = self._vision_session.run(vision_inputs)
+            invocation_context = getattr(self._vision_session, "invocation_context", None)
+            if invocation_context is None:
+                vision_outputs = self._vision_session.run(vision_inputs)
+            else:
+                with invocation_context(
+                    phase="vision",
+                    logical_invocation="vision_encode",
+                    is_prefill=False,
+                    is_decode=False,
+                ):
+                    vision_outputs = self._vision_session.run(vision_inputs)
 
             # Deactivate vision session
             logger.debug("Deactivating vision session after inference")
@@ -428,7 +491,7 @@ class VisionHandler:
         Complete pipeline: prepare inputs and run vision inference
 
         Args:
-            image_url: URL or path to image
+            image_url: URL, path, or PIL image
             query: Text query
 
         Returns:
@@ -445,17 +508,56 @@ class VisionHandler:
 
         return vision_inputs, vision_outputs
 
+    def prepare_processor_inputs(
+        self, image_url: str, query: str, prefill_seq_len: int
+    ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], int]:
+        """Build padded vision and language inputs without a runtime session."""
+        if self._processor is None:
+            raise ValueError("A processor is required to build vision-language inputs.")
+
+        model_type = getattr(getattr(self._qeff_model, "model", None).config, "model_type", "")
+        if model_type == "internvl_chat":
+            vision_inputs, lang_inputs = self.prepare_internVL_inputs(image_url, query)
+        elif model_type == "molmo":
+            vision_inputs, lang_inputs = self.prepare_molmo_inputs(image_url, query)
+        else:
+            vision_inputs, lang_inputs = self.prepare_vlm_inputs(image_url, query, prefill_seq_len)
+
+        pad_token_id = 1
+        input_length = lang_inputs["input_ids"].shape[1]
+        num_chunks = -(input_length // -prefill_seq_len)
+        padded_length = num_chunks * prefill_seq_len
+        lang_inputs["input_ids"] = torch.nn.functional.pad(
+            lang_inputs["input_ids"], (0, padded_length - input_length), "constant", pad_token_id
+        )
+        lang_inputs["attention_mask"] = torch.nn.functional.pad(
+            lang_inputs["attention_mask"], (0, padded_length - input_length), "constant", 0
+        )
+        if "mm_token_type_ids" in lang_inputs:
+            lang_inputs["mm_token_type_ids"] = torch.nn.functional.pad(
+                lang_inputs["mm_token_type_ids"], (0, padded_length - input_length), "constant", 0
+            )
+        if "cross_attention_mask" in lang_inputs:
+            lang_inputs["cross_attention_mask"] = torch.nn.functional.pad(
+                lang_inputs["cross_attention_mask"], (0, 0, 0, 0, 0, padded_length - input_length)
+            )
+
+        lang_inputs = {name: np.asarray(value) for name, value in lang_inputs.items()}
+        if "position_ids" in lang_inputs:
+            lang_inputs.pop("attention_mask", None)
+        else:
+            lang_inputs["position_ids"] = np.where(lang_inputs.pop("attention_mask"), np.arange(padded_length), -1)
+        lang_inputs["image_idx"] = np.array([[0]])
+        return vision_inputs, lang_inputs, num_chunks
+
     def get_processed_inputs(
         self, image_url: str, query: str, prefill_seq_len: int
-    ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
-        """
-        Process vision inputs and prepare language model inputs
-
+    ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], int]:
+        """Prepare model inputs and execute the vision encoder.
         Args:
-            image_url: URL or path to image
+            image_url: URL, path, or PIL image
             query: Text query
             padded_len: Padded sequence length for language model
-
         Returns:
             Tuple of (language_inputs, vision_outputs)
         """
@@ -463,57 +565,11 @@ class VisionHandler:
             raise ValueError("Vision handler not properly initialized")
 
         try:
-            ## Get vlm inputs ##
-            if (
-                hasattr(self._qeff_model.model.config, "model_type")
-                and self._qeff_model.model.config.model_type == "internvl_chat"
-            ):
-                vision_inputs, lang_inputs = self.prepare_internVL_inputs(image_url, query)
-            elif (
-                hasattr(self._qeff_model.model.config, "model_type")
-                and self._qeff_model.model.config.model_type == "molmo"
-            ):
-                vision_inputs, lang_inputs = self.prepare_molmo_inputs(image_url, query)
-            else:
-                vision_inputs, lang_inputs = self.prepare_vlm_inputs(image_url, query, prefill_seq_len)
-
-            # Handle padding for language model
-            pad_token_id = 1
-            input_ids_length = lang_inputs["input_ids"].shape[1]
-            num_chunks = -(input_ids_length // -prefill_seq_len)
-            padded_len = num_chunks * prefill_seq_len
-
-            lang_inputs["input_ids"] = torch.nn.functional.pad(
-                lang_inputs["input_ids"],
-                (0, padded_len - input_ids_length),
-                "constant",
-                pad_token_id,
-            )
-            lang_inputs["attention_mask"] = torch.nn.functional.pad(
-                lang_inputs["attention_mask"], (0, padded_len - input_ids_length), "constant", 0
-            )
-
-            if "cross_attention_mask" in lang_inputs:
-                lang_inputs["cross_attention_mask"] = torch.nn.functional.pad(
-                    lang_inputs["cross_attention_mask"], (0, 0, 0, 0, 0, padded_len - input_ids_length)
-                )
-
-            for k, v in lang_inputs.items():
-                lang_inputs[k] = np.array(v)
-
+            vision_inputs, lang_inputs, num_chunks = self.prepare_processor_inputs(image_url, query, prefill_seq_len)
             vision_outputs = {}
             if vision_inputs:
                 self.setup_vision_buffers()
                 vision_outputs = self.run_vision_inference(vision_inputs)
-
-            if "position_ids" in lang_inputs:
-                lang_inputs.pop("attention_mask")
-            else:
-                lang_inputs["position_ids"] = np.where(lang_inputs.pop("attention_mask"), np.arange(padded_len), -1)
-
-            lang_inputs["image_idx"] = np.array([[0]])
-
             return lang_inputs, vision_outputs, num_chunks
-
-        except Exception as e:
-            raise RuntimeError(f"Failed to process vision-language inputs: {str(e)}")
+        except Exception as error:
+            raise RuntimeError(f"Failed to process vision-language inputs: {error}") from error

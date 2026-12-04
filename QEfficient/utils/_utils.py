@@ -12,7 +12,7 @@ import os
 import subprocess
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any
 
 import requests
 import torch
@@ -28,7 +28,143 @@ from transformers import (
 
 from QEfficient.utils.constants import KWARGS_INCLUSION_LIST, QEFF_MODELS_DIR, Constants, QnnConstants
 from QEfficient.utils.hash_utils import json_serializable
-from QEfficient.utils.logging_utils import logger
+from QEfficient.utils.logging_utils import QEFFLogger
+
+logger = QEFFLogger.get_logger("INFRA")
+
+# Retained-state buffer name stems that correspond to per-sequence decoder state vLLM transfers
+# between disaggregated prefill and decode workers: classical attention KV (past_key/past_value),
+# DeepSeek-V3 MLA (compressed_kv/k_pe), and hybrid linear-attention state (conv_state/recurrent_state
+# on Qwen3.5/Qwen3.5-MoE). Vision/multimodal retained buffers (vision_embeds, pixel_values, image_idx,
+# deepstack_features, ...) are intentionally excluded — they are not part of the cross-worker payload.
+_KV_RETAINED_STEMS = (
+    "past_key.",
+    "past_value.",
+    "compressed_kv.",
+    "k_pe.",
+    "conv_state.",
+    "recurrent_state.",
+    "index_key.",
+    "indexer_key.",
+)
+_RETAINED_STATE_SUFFIX = "_RetainedState"
+_INTERNAL_RETAINED_STATE_SUFFIX = "_InternalRetainedState"
+
+
+def resolve_torch_dtype(dtype: Any, default: torch.dtype = torch.float32) -> torch.dtype:
+    """Normalize torch dtype aliases from configs or user kwargs."""
+    if dtype is None:
+        return default
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    if isinstance(dtype, str):
+        # Configs and CLI kwargs use both HF-style strings and short aliases for the same torch dtypes.
+        normalized = dtype.replace("torch.", "").lower()
+        return {
+            "float": torch.float32,
+            "float32": torch.float32,
+            "fp32": torch.float32,
+            "float16": torch.float16,
+            "fp16": torch.float16,
+            "half": torch.float16,
+            "bfloat16": torch.bfloat16,
+            "bf16": torch.bfloat16,
+        }.get(normalized, default)
+    return default
+
+
+def validate_kv_cache_prefix(kv_cache_prefix: str | None) -> str | None:
+    """
+    Validate the optional KV-cache buffer-name prefix.
+
+    The prefix is injected as an infix token into KV retained-state names
+    (``past_key.0_RetainedState`` -> ``past_key.0_<prefix>_RetainedState``), so it must be a plain
+    alphanumeric token. Disallowing ``.`` and ``_`` keeps the ``past_key.{layer}_{prefix}`` structure
+    unambiguous for downstream regex matching.
+
+    Returns the prefix unchanged when valid, or ``None`` when not provided.
+    """
+    if kv_cache_prefix is None:
+        return None
+    if not isinstance(kv_cache_prefix, str) or not kv_cache_prefix.isalnum():
+        raise ValueError(
+            "kv_cache_prefix must be a non-empty alphanumeric string (no '.', '_' or whitespace); "
+            f"got {kv_cache_prefix!r}"
+        )
+    return kv_cache_prefix
+
+
+def _infix_kv_prefix(name: str, kv_cache_prefix: str) -> str:
+    """Insert ``_<prefix>`` before the ``_RetainedState`` suffix for LLM KV-cache buffers only."""
+    if not name.endswith(_RETAINED_STATE_SUFFIX):
+        return name
+    stem = name[: -len(_RETAINED_STATE_SUFFIX)]
+    if not any(stem.startswith(kv_stem) for kv_stem in _KV_RETAINED_STEMS):
+        return name
+    return f"{stem}_{kv_cache_prefix}{_RETAINED_STATE_SUFFIX}"
+
+
+def apply_kv_cache_prefix(output_names, kv_cache_prefix: str | None):
+    """
+    Insert an infix token into LLM KV-cache retained-state output names.
+
+    ``past_key.0_RetainedState`` -> ``past_key.0_<prefix>_RetainedState`` (and likewise for
+    ``past_value`` / ``compressed_kv`` / ``k_pe``). The matching device input buffer is named by the
+    compiler by stripping ``_RetainedState`` (``past_key.0_<prefix>``), so KV retention pairing is
+    preserved. Vision/multimodal retained buffers are left untouched.
+
+    Accepts either a flat ``List[str]`` (CausalLM / single-QPC VLM) or the
+    ``{"vision": [...], "lang": [...]}`` dict (dual-QPC VLM); for the dict form only the ``lang`` list
+    is rewritten. No-op when ``kv_cache_prefix`` is falsy. The input is not mutated in place.
+    """
+    if not kv_cache_prefix:
+        return output_names
+    validate_kv_cache_prefix(kv_cache_prefix)
+
+    if isinstance(output_names, dict):
+        result = dict(output_names)
+        if result.get("lang") is not None:
+            result["lang"] = [_infix_kv_prefix(name, kv_cache_prefix) for name in result["lang"]]
+        return result
+    return [_infix_kv_prefix(name, kv_cache_prefix) for name in output_names]
+
+
+def align_kv_input_names_to_retained_outputs(input_names, output_names):
+    """
+    Rename KV-cache *input* buffers so each pairs with its retained-state *output*.
+
+    The AIC compiler retains a KV buffer by matching an output ``X_RetainedState`` to the input named
+    ``X`` (suffix stripped). When the retained outputs carry an injected prefix
+    (``past_key.0_<prefix>_RetainedState``), the corresponding input must be renamed from
+    ``past_key.0`` to ``past_key.0_<prefix>`` for the pairing to hold.
+
+    This derives the rename purely from ``output_names`` (which already carry any prefix), so callers
+    that build prefixed outputs do not need to thread the prefix separately. It is a no-op for inputs
+    that already match a retained output exactly, and for non-KV inputs. ``input_names`` is not mutated.
+    """
+    # Stripped target names from retained KV outputs, e.g. {"past_key.0_VLLM", "past_value.0_VLLM"}.
+    retained_targets = []
+    for name in output_names:
+        stem = None
+        if name.endswith(_RETAINED_STATE_SUFFIX):
+            stem = name[: -len(_RETAINED_STATE_SUFFIX)]
+        elif name.endswith(_INTERNAL_RETAINED_STATE_SUFFIX):
+            stem = name[: -len(_INTERNAL_RETAINED_STATE_SUFFIX)]
+        if stem is None:
+            continue
+        if any(stem.startswith(kv_stem) for kv_stem in _KV_RETAINED_STEMS):
+            retained_targets.append(stem)
+    retained_set = set(retained_targets)
+
+    aligned = []
+    for name in input_names:
+        if not any(name.startswith(stem) for stem in _KV_RETAINED_STEMS) or name in retained_set:
+            aligned.append(name)
+            continue
+        # Find a retained target that is this input with an extra "_<prefix>" infix.
+        match = next((t for t in retained_targets if t == name or t.startswith(name + "_")), None)
+        aligned.append(match if match is not None else name)
+    return aligned
 
 
 class LRUCache:
@@ -82,12 +218,12 @@ def login_and_download_hf_lm(model_name, *args, **kwargs):
 
 
 def hf_download(
-    repo_id: Optional[str] = None,
-    cache_dir: Optional[str] = None,
-    hf_token: Optional[str] = None,
-    allow_patterns: Optional[List[str]] = None,
-    ignore_patterns: Optional[List[str]] = None,
-    max_retries: Optional[int] = Constants.MAX_RETRIES,
+    repo_id: str | None = None,
+    cache_dir: str | None = None,
+    hf_token: str | None = None,
+    allow_patterns: list[str] | None = None,
+    ignore_patterns: list[str] | None = None,
+    max_retries: int | None = Constants.MAX_RETRIES,
 ):
     # Setup cache_dir
     if cache_dir is not None:
@@ -161,7 +297,7 @@ def get_onnx_dir_name(model_name, has_fbs):
         return f"onnx_{model_name_safe}_without_fbs"
 
 
-def onnx_exists(model_name: str, full_batch_size: int) -> Tuple[bool, str, str]:
+def onnx_exists(model_name: str, full_batch_size: int) -> tuple[bool, str, str]:
     """
     Checks if qpc files already exists, removes the directory if files have been manipulated.
     ---------
@@ -201,11 +337,11 @@ def onnx_exists(model_name: str, full_batch_size: int) -> Tuple[bool, str, str]:
 
 def load_hf_tokenizer(
     pretrained_model_name_or_path: str,
-    cache_dir: Optional[str] = None,
-    hf_token: Optional[str] = None,
+    cache_dir: str | None = None,
+    hf_token: str | None = None,
     padding_side: str = "right",
     **kwargs,
-) -> Union[PreTrainedTokenizerFast, PreTrainedTokenizer]:
+) -> PreTrainedTokenizerFast | PreTrainedTokenizer:
     # FIXME: Fix kwargs to take token, cache_dir and pass via kwargs only on line 129
     logger.info("Loading Tokenizer")
     if hf_token is not None:
@@ -230,10 +366,10 @@ def load_hf_tokenizer(
 
 def load_hf_processor(
     pretrained_model_name_or_path: str,
-    cache_dir: Optional[str] = None,
-    hf_token: Optional[str] = None,
+    cache_dir: str | None = None,
+    hf_token: str | None = None,
     **kwargs,
-) -> Union[PreTrainedTokenizerFast, PreTrainedTokenizer]:
+) -> PreTrainedTokenizerFast | PreTrainedTokenizer:
     logger.info("Loading Processor")
     if hf_token is not None:
         login(hf_token)
@@ -263,8 +399,8 @@ def get_qpc_dir_path(
     mxint8,
     device_group,
     full_batch_size,
-    num_speculative_tokens: Optional[int] = None,
-    enable_qnn: Optional[bool] = False,
+    num_speculative_tokens: int | None = None,
+    enable_qnn: bool | None = False,
 ):
     # Create a unique directory name for the QPC model based on all parameters
     qpc_base_dir_name = (
@@ -294,7 +430,7 @@ def check_and_assign_cache_dir(local_model_dir, cache_dir):
     return cache_dir if cache_dir else None
 
 
-def padding_check_and_fix(tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast]) -> None:
+def padding_check_and_fix(tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast) -> None:
     """
     Checks and fixes tokenizer padding side and pad_token_id viability.
     --------
@@ -316,7 +452,11 @@ def padding_check_and_fix(tokenizer: Union[PreTrainedTokenizer, PreTrainedTokeni
 
 
 def get_sliding_window_layers(config):
-    return torch.tensor([bool((i + 1) % 4) for i in range(config.num_hidden_layers)], dtype=torch.bool)
+    if hasattr(config, "layer_types") and config.layer_types is not None:
+        return torch.tensor([layer_type == "sliding_attention" for layer_type in config.layer_types], dtype=torch.bool)
+
+    pattern = getattr(config, "sliding_window_pattern", 4)
+    return torch.tensor([bool((i + 1) % pattern) for i in range(config.num_hidden_layers)], dtype=torch.bool)
 
 
 def get_sliding_window_shapes(config, batch_size, seq_len):
@@ -351,12 +491,12 @@ def get_sliding_window_shapes(config, batch_size, seq_len):
         n_heads = config.n_heads
         d_head = config.d_model // config.n_heads
     elif hasattr(config, "new_decoder_architecture"):  # Check for Falcon
-        new_decoder_architecture = getattr(config, "new_decoder_architecture")
+        new_decoder_architecture = config.new_decoder_architecture
         if new_decoder_architecture:  # multi_query is ignored when new_decoder_architecture is True
             n_heads = config.num_attention_heads
         else:
             if hasattr(config, "multi_query"):
-                multi_query_value = getattr(config, "multi_query")
+                multi_query_value = config.multi_query
                 if multi_query_value:
                     n_heads = 1  # MQA , multi query is true
                 else:
@@ -380,7 +520,7 @@ def get_sliding_window_shapes(config, batch_size, seq_len):
     chunked_cache_shape = [
         batch_size,
         n_heads,
-        seq_len if seq_len < chunk_seq_len else chunk_seq_len,
+        min(chunk_seq_len, seq_len),
         d_head,
     ]
 
@@ -419,12 +559,12 @@ def get_padding_shape_from_config(config, batch_size, seq_len):
         n_heads = config.n_heads
         d_head = config.d_model // config.n_heads
     elif hasattr(config, "new_decoder_architecture"):  # Check for Falcon
-        new_decoder_architecture = getattr(config, "new_decoder_architecture")
+        new_decoder_architecture = config.new_decoder_architecture
         if new_decoder_architecture:  # multi_query is ignored when new_decoder_architecture is True
             n_heads = config.num_attention_heads
         else:
             if hasattr(config, "multi_query"):
-                multi_query_value = getattr(config, "multi_query")
+                multi_query_value = config.multi_query
                 if multi_query_value:
                     n_heads = 1  # MQA , multi query is true
                 else:
@@ -436,7 +576,7 @@ def get_padding_shape_from_config(config, batch_size, seq_len):
     if hasattr(config, "architectures") and config.architectures is not None:  # Check for Starcoder1 - 3D layout
         if "GPTBigCodeForCausalLM" in config.architectures:
             if hasattr(config, "multi_query"):
-                multi_query_value = getattr(config, "multi_query")
+                multi_query_value = config.multi_query
                 if multi_query_value:
                     n_heads = 1  # MQA , multi query is true
                 else:
@@ -514,7 +654,7 @@ def get_padding_shape_vlm(config, ctx_len, batch_size=1):
     return padding_shape
 
 
-def create_model_params(qeff_model, **kwargs) -> Dict:
+def create_model_params(qeff_model, **kwargs) -> dict:
     """
     Constructs a dictionary of model parameters.
 
@@ -535,7 +675,7 @@ def create_model_params(qeff_model, **kwargs) -> Dict:
     return model_params
 
 
-def execute_command(process: str, command: str, output_file_path: Optional[str] = None):
+def execute_command(process: str, command: str, output_file_path: str | None = None):
     """
     Executes the give command using subprocess.
 
@@ -571,7 +711,7 @@ def execute_command(process: str, command: str, output_file_path: Optional[str] 
                 print(f"Failed to create {stderr_path}: {e}")
 
 
-def load_yaml(file_path: str) -> Dict[Any, Any]:
+def load_yaml(file_path: str) -> dict[Any, Any]:
     """
     Opens the given YAML file, load and return the Dict.
 
@@ -591,7 +731,7 @@ def load_yaml(file_path: str) -> Dict[Any, Any]:
     return config_data
 
 
-def load_json(file_path: str) -> Dict[Any, Any]:
+def load_json(file_path: str) -> dict[Any, Any]:
     """
     Opens the given JSON file, load and return the JSON object.
 
@@ -638,32 +778,6 @@ def create_json(file_path: str, json_data: object):
         print(f"Failed to create JSON File {file_path}: {e}")
 
 
-def generate_mdp_partition_config(num_devices: int, num_cores: int) -> str:
-    """
-    Generates an MDP partition configuration JSON file using the create_json utility.
-
-    Args:
-        num_devices (int): Number of devices.
-        num_cores (int): Number of cores per device.
-        output_dir (str): Directory where the JSON file will be saved.
-
-    Returns:
-        str: Path to the generated JSON file.
-    """
-
-    mdp_config = {
-        "connections": [{"devices": list(range(num_devices)), "type": "p2p"}],
-        "partitions": [
-            {
-                "name": "Partition0",
-                "devices": [{"deviceId": d, "numCores": num_cores} for d in range(num_devices)],
-            }
-        ],
-    }
-
-    return mdp_config
-
-
 def model_swap(func):
     def wrapper(*args, **kwargs):
         if "model" in kwargs and kwargs["model"] is not None:
@@ -693,7 +807,7 @@ def make_serializable(obj):
 class IOInfo:
     name: str
     datatype: torch.dtype
-    shape: Tuple[Union[int, str], ...]
+    shape: tuple[int | str, ...]
 
     def __repr__(self):
         return f"input_name:{self.name}\tdatatype:{self.datatype}\tshape:{self.shape}"
@@ -702,9 +816,16 @@ class IOInfo:
 def dump_qconfig(func):
     def wrapper(self, *args, **kwargs):
         result = func(self, *args, **kwargs)
+        # Skip qconfig dumping when no QPC was actually produced (e.g. the
+        # layer-wise export short-circuits compile to return an ONNX path).
+        # Without this guard we'd hit a TypeError inside create_and_dump_qconfigs
+        # and surface a confusing user-facing message.
+        qpc_path = getattr(self, "qpc_path", None)
+        if qpc_path is None:
+            return result
         try:
             create_and_dump_qconfigs(
-                self.qpc_path,
+                qpc_path,
                 self.onnx_path,
                 self.get_model_config,
                 [cls.__name__ for cls in self._pytorch_transforms],
@@ -720,13 +841,13 @@ def dump_qconfig(func):
                 },
             )
         except Exception as e:
-            print(f"An unexpected error occurred while dumping the qconfig: {e}")
+            logger.debug("Skipping qconfig dump: %s", e)
         return result
 
     return wrapper
 
 
-def get_qaic_sdk_version(qaic_sdk_xml_path: str) -> Optional[str]:
+def get_qaic_sdk_version(qaic_sdk_xml_path: str) -> str | None:
     """
     Extracts the QAIC SDK version from the given SDK XML file.
 
@@ -791,7 +912,7 @@ def create_and_dump_qconfigs(
                 "specializations": make_serializable(specializations),
                 "mdp_ts_num_devices": mdp_ts_num_devices,
                 "num_speculative_tokens": num_speculative_tokens,
-                **compiler_options,
+                **make_serializable(compiler_options),
             },
             "aic_sdk_config": {
                 "qaic_apps_version": get_qaic_sdk_version(Constants.SDK_APPS_XML),
@@ -803,7 +924,7 @@ def create_and_dump_qconfigs(
     if enable_qnn:
         qnn_sdk_path = os.getenv(QnnConstants.QNN_SDK_PATH_ENV_VAR_NAME)
         if not qnn_sdk_path:
-            raise EnvironmentError(
+            raise OSError(
                 f"QNN_SDK_PATH {qnn_sdk_path} is not set. Please set {QnnConstants.QNN_SDK_PATH_ENV_VAR_NAME}"
             )
         qnn_sdk_yaml_path = os.path.join(qnn_sdk_path, QnnConstants.QNN_SDK_YAML)
@@ -839,7 +960,7 @@ def custom_format_warning(msg, category, *args, **kwargs):
     return f"{YELLOW}[Warning]: {msg}{RESET}\n"
 
 
-def _infer_specialization_name(spec: Dict, index: int, module_name: Optional[str] = None) -> str:
+def _infer_specialization_name(spec: dict, index: int, module_name: str | None = None) -> str:
     """
     Infer a human-readable name for a specialization entry.
 
@@ -903,7 +1024,7 @@ def _infer_specialization_name(spec: Dict, index: int, module_name: Optional[str
     return "Prefill"
 
 
-def to_named_specializations(specializations: List[Dict], module_name: Optional[str] = None) -> List[Dict]:
+def to_named_specializations(specializations: list[dict], module_name: str | None = None) -> list[dict]:
     """
     Convert flat specialization dicts to the nested ``{name, symbols}`` format
     expected by the backend compiler.
@@ -941,7 +1062,7 @@ def to_named_specializations(specializations: List[Dict], module_name: Optional[
     # Deduplicate names: if two entries share the same inferred name (e.g. both
     # have seq_len=1 in a raw-dict override path), append a positional suffix so
     # the compiler never sees duplicate graph names.
-    seen: Dict[str, int] = {}
+    seen: dict[str, int] = {}
     for entry in result:
         name = entry["name"]
         if name in seen:
@@ -955,7 +1076,7 @@ def to_named_specializations(specializations: List[Dict], module_name: Optional[
     return result
 
 
-def get_attr_or_key(obj: Any, names: Tuple[str, ...], default: Any = None) -> Any:
+def get_attr_or_key(obj: Any, names: tuple[str, ...], default: Any = None) -> Any:
     if obj is None:
         return default
     for name in names:

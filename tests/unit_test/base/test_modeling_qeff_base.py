@@ -11,9 +11,27 @@ CPU-only tests that do NOT require QAIC hardware.
 Run with: pytest tests/unit_test/base/ -n auto -v
 """
 
+import json
+import logging
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, List, Optional
+from unittest.mock import patch
+
+import onnx
 import pytest
+import torch
+from onnx import TensorProto, helper
 from transformers import GPT2Config, GPT2LMHeadModel, LlamaConfig, LlamaForCausalLM
 
+from QEfficient.base.modeling_qeff import _normalize_retained_state_inputs, generate_mdp_compiler_dump
+from QEfficient.compile.mdp_generator import (
+    _get_layer_num_from_inputs,
+    _layer_partition_bounds,
+    generate_disagg_mdp_intersection_config,
+    generate_disagg_mdp_partition_config,
+)
 from QEfficient.transformers.models.modeling_auto import QEFFAutoModelForCausalLM
 
 VOCAB_SIZE = 500
@@ -119,6 +137,57 @@ class TestQEFFBaseModelProperties:
 
 
 @pytest.mark.cpu_only
+def test_subfunction_retained_state_passthrough_is_written(tmp_path):
+    state_name = "past_compressor_gate_buffer.5"
+    retained_name = f"{state_name}_RetainedState"
+    function = helper.make_function(
+        "qeff.test",
+        "CustomRMSNorm",
+        [state_name],
+        [state_name],
+        [],
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    node = helper.make_node(
+        "CustomRMSNorm",
+        [state_name],
+        [retained_name],
+        domain="qeff.test",
+        name="/model/layers.5/CustomRMSNorm",
+    )
+    graph = helper.make_graph(
+        [node],
+        "retained_state_passthrough",
+        [helper.make_tensor_value_info(state_name, TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info(retained_name, TensorProto.FLOAT, [1, 2])],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid("qeff.test", 1)],
+        functions=[function],
+    )
+
+    _normalize_retained_state_inputs(model)
+
+    assert [node.op_type for node in model.functions[0].node] == ["Constant", "Constant", "Gather", "ScatterND"]
+    assert model.functions[0].output == [f"{state_name}_QEffRetainedState"]
+    onnx.checker.check_model(model)
+
+    onnx_path = tmp_path / "retained_state_passthrough.onnx"
+    onnx.save(model, onnx_path)
+    mdp_json = generate_disagg_mdp_partition_config(
+        onnx_path=str(onnx_path),
+        num_devices=2,
+        num_partitions=2,
+        num_layers=6,
+        num_cores=4,
+    )
+    partition_one_nodes = mdp_json["partitions"][1]["nodeList"]
+    assert state_name in partition_one_nodes
+    assert node.name in partition_one_nodes
+
+
+@pytest.mark.cpu_only
 class TestQEFFBaseModelWeightOffloading:
     """Test weight offloading functionality."""
 
@@ -163,20 +232,67 @@ class TestQEFFBaseModelWeightOffloading:
         qeff._model_offloaded_check()
 
     def test_offload_clears_parameter_storage(self):
-        """_offload_model_weights clears parameter storage."""
+        """_offload_model_weights moves all parameters and buffers to meta device."""
         model, cfg = make_tiny_gpt2()
         qeff = QEFFAutoModelForCausalLM(model)
-        # Check that parameters have storage before offloading
-        has_storage_before = any(p.storage() and p.storage().size() > 0 for p in qeff.model.parameters())
-        assert has_storage_before
+        # Check that parameters are NOT on meta before offloading
+        assert not any(p.is_meta for p in qeff.model.parameters())
 
         qeff._offload_model_weights(offload_pt_weights=True)
 
-        # After offloading, parameters should have no storage or be on meta device
-        has_storage_after = any(
-            p.storage() and p.storage().size() > 0 for p in qeff.model.parameters() if not p.is_meta
-        )
-        assert not has_storage_after
+        # After offloading, ALL parameters and buffers must be on meta device
+        assert all(p.is_meta for p in qeff.model.parameters())
+        assert all(b.is_meta for b in qeff.model.buffers())
+
+    def test_offload_clears_plain_tensor_attributes(self):
+        """_offload_model_weights clears plain tensor attributes (not params/buffers)."""
+        model, cfg = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+
+        # Attach a plain tensor attribute to a submodule (simulates MoE stacked weights)
+        first_child = next(iter(qeff.model.modules()))
+        first_child.extra_weight = torch.randn(8, 8)
+        assert not first_child.extra_weight.is_meta
+
+        qeff._offload_model_weights(offload_pt_weights=True)
+
+        # The plain tensor attribute should also be on meta device
+        assert first_child.extra_weight.is_meta
+
+    def test_offload_preserves_plain_tensor_shape_and_dtype(self):
+        """_offload_model_weights must keep shape/dtype of plain tensor attributes.
+
+        Regression guard: an earlier implementation replaced unregistered tensor
+        attributes with ``torch.empty(0, device="meta")``, which silently broke
+        downstream code that broadcasts against or copies into them (e.g. the
+        LoRA re-export path that calls ``module.lora_scalings.copy_(...)``).
+        Meta tensors carry no storage regardless of shape, so preserving shape
+        costs nothing and keeps shape-dependent code working.
+        """
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+
+        first_child = next(iter(qeff.model.modules()))
+        first_child.extra_weight = torch.randn(3, 1, 1, 1, dtype=torch.float32)
+
+        qeff._offload_model_weights(offload_pt_weights=True)
+
+        assert first_child.extra_weight.is_meta
+        assert tuple(first_child.extra_weight.shape) == (3, 1, 1, 1)
+        assert first_child.extra_weight.dtype == torch.float32
+
+        # Shape-dependent ops downstream must still type-check; this raised
+        # ``RuntimeError: output with shape [0] doesn't match the broadcast
+        # shape [3, 1, 1, 0]`` under the broken implementation.
+        first_child.extra_weight.copy_(torch.ones(3, 1, 1, 1))
+
+
+@pytest.mark.cpu_only
+def _get_any_attn_blocking_config(model):
+    for m in model.modules():
+        if hasattr(m, "attn_blocking_config"):
+            return m.attn_blocking_config
+    return None
 
 
 @pytest.mark.cpu_only
@@ -202,6 +318,295 @@ class TestQEFFBaseModelHashParams:
         qeff = QEFFAutoModelForCausalLM(model, pretrained_model_name_or_path="test-model")
         assert "pretrained_model_name_or_path" in qeff.hash_params
         assert qeff.hash_params["pretrained_model_name_or_path"] == "test-model"
+
+
+@pytest.mark.cpu_only
+class TestQEFFBaseModelTransformBlocking:
+    """Tests for QEFFBaseModel.transform() attention blocking behavior."""
+
+    def test_transform_clears_existing_blocking_config_when_blocking_is_disabled(self):
+        from QEfficient.blocking.attention_blocking import BlockingMode
+
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model)
+
+        qeff.transform(
+            ctx_len=CTX_LEN,
+            seq_len=SEQ_LEN,
+            bs=1,
+            qaic_config={"blocking_mode": "kv", "num_kv_blocks": 2},
+        )
+        blocking_config = _get_any_attn_blocking_config(qeff.model)
+        assert blocking_config.mode == BlockingMode.KV
+
+        qeff.transform(ctx_len=CTX_LEN, seq_len=SEQ_LEN, bs=1)
+
+        blocking_config = _get_any_attn_blocking_config(qeff.model)
+        assert blocking_config.mode == BlockingMode.NONE
+        assert "blocking_kwargs" not in qeff.hash_params
+
+    @pytest.mark.parametrize(
+        "blocking_mode", ["kv", "kv_paged", "q", "qkv", "qkv_paged", "hq", "hkv", "hkv_paged", "hqkv", "hqkv_paged"]
+    )
+    def test_transform_blocking_mode_runs_auto_configurator(self, blocking_mode):
+        # Use a slightly larger head count here to make it possible for "h" mode to result in head blocking
+        # when num_devices > 1.
+        cfg = LlamaConfig(
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            hidden_size=64,
+            intermediate_size=128,
+            vocab_size=VOCAB_SIZE,
+            max_position_embeddings=CTX_LEN,
+        )
+        model = LlamaForCausalLM(cfg).eval()
+        qeff = QEFFAutoModelForCausalLM(model)
+
+        high_cl = 131072
+        qaic_config = {
+            "blocking_mode": blocking_mode,
+            # Do not specify num_kv_blocks/num_q_blocks/head_block_size, so auto configurator is used.
+        }
+
+        qeff.transform(
+            ctx_len=high_cl,
+            seq_len=high_cl,
+            bs=1,
+            num_devices=2,
+            qaic_config=qaic_config,
+            aic_num_cores=16,
+            convert_to_fp16=False,
+        )
+
+        cfg = _get_any_attn_blocking_config(qeff.model)
+        assert cfg is not None, (
+            "Expected BlockingAttentionTransform to attach attn_blocking_config to attention modules"
+        )
+
+        decided_mode = cfg.mode.value
+        requested_mode = blocking_mode
+
+        # If the configurator decides blocking is not needed, decided_mode can be "".
+        # Otherwise, the decided mode should be a substring of the requested mode.
+        assert decided_mode in requested_mode
+
+        # For each kind of blocking that was decided, ensure it actually enabled >1 blocks.
+        if "kv" in decided_mode:
+            assert cfg.num_kv_blocks is not None and cfg.num_kv_blocks > 1
+        if "q" in decided_mode:
+            assert cfg.num_q_blocks is not None and cfg.num_q_blocks > 1
+        if "h" in decided_mode:
+            assert cfg.head_block_size is not None and cfg.head_block_size > 1
+
+    @pytest.mark.parametrize(
+        ("compiler_options", "expected_moe_num_devices"),
+        [
+            pytest.param({}, 8, id="no_mdp_partitions"),
+            pytest.param({"mdp_num_partitions": 1}, 8, id="single_partition"),
+            pytest.param({"mdp_num_partitions": 4}, 2, id="pp4_ts2"),
+        ],
+    )
+    def test_transform_passes_partition_ts_devices_to_moe_transform(
+        self, monkeypatch, compiler_options, expected_moe_num_devices
+    ):
+        from QEfficient.base import modeling_qeff
+
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+        captured_kwargs = {}
+
+        def fake_moe_apply(model, **kwargs):
+            captured_kwargs.update(kwargs)
+            return model, False
+
+        monkeypatch.setattr(modeling_qeff.OptimizedMoETransform, "apply", staticmethod(fake_moe_apply))
+
+        qeff.transform(
+            ctx_len=32,
+            seq_len=8,
+            bs=1,
+            num_devices=8,
+            qaic_config={"moe_config": {"flavour": "expert_parallel"}},
+            aic_num_cores=16,
+            prefill_only=True,
+            prefill_seq_len=8,
+            **compiler_options,
+        )
+
+        assert captured_kwargs["num_devices"] == expected_moe_num_devices
+
+    def test_transform_uses_decode_seq_len_when_prefill_seq_len_is_missing(self, monkeypatch):
+        from QEfficient.base import modeling_qeff
+
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+        captured_kwargs = {}
+
+        def fake_moe_apply(model, **kwargs):
+            captured_kwargs.update(kwargs)
+            return model, False
+
+        monkeypatch.setattr(modeling_qeff.OptimizedMoETransform, "apply", staticmethod(fake_moe_apply))
+
+        qeff.transform(
+            ctx_len=32,
+            seq_len=1,
+            bs=1,
+            num_devices=8,
+            qaic_config={"moe_config": {"flavour": "expert_parallel", "expert_parallel_chunk_size": 8}},
+            aic_num_cores=16,
+            prefill_only=False,
+        )
+
+        assert captured_kwargs["prefill_seq_len"] == 1
+
+    def test_transform_rejects_invalid_mdp_num_partitions_for_moe_transform(self):
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+
+        with pytest.raises(ValueError, match="mdp_num_partitions must be greater than zero"):
+            qeff.transform(
+                ctx_len=32,
+                seq_len=8,
+                bs=1,
+                num_devices=8,
+                qaic_config={"moe_config": {"flavour": "expert_parallel"}},
+                aic_num_cores=16,
+                prefill_only=True,
+                prefill_seq_len=8,
+                mdp_num_partitions=0,
+            )
+
+    @pytest.mark.parametrize("blocking_mode", ["h_paged", "hq_paged", "q_paged"])
+    def test_paged_mode_without_kv_blocking_raises_value_error(self, blocking_mode):
+        # Paged attention reads the cache block-wise, so it is only valid alongside
+        # KV blocking. h_paged/hq_paged/q_paged never enable KV blocking, so they
+        # must fail clearly instead of silently exporting a wrong-output graph.
+        from QEfficient.blocking.blocking_configurator import build_transformer_blocking_config
+
+        cfg = LlamaConfig(
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            hidden_size=64,
+            intermediate_size=128,
+            vocab_size=VOCAB_SIZE,
+            max_position_embeddings=131072,
+        )
+        high_cl = 131072
+
+        with pytest.raises(ValueError, match="Paged attention is only valid alongside KV blocking"):
+            build_transformer_blocking_config(
+                cfg,
+                blocking_mode=blocking_mode,
+                ctx_len=high_cl,
+                seq_len=high_cl,
+                bs=1,
+                compile_config={"mdp_ts_num_devices": 2, "aic_num_cores": 16},
+            )
+
+    def test_cpl_greater_than_kv_block_size_raises_not_implemented(self):
+        # qeff.export()'s own dummy-input construction always forces
+        # seq_len == kv_block_size when paged attention is enabled
+        # (modeling_auto.py's `seq_len = kv_block_size = -(-seq_len // num_kv_blocks)`),
+        # so a real qeff.export() call can never actually exercise CPL > kv_block_size.
+        # Call the transformed model's forward() directly instead, with a
+        # deliberately smaller physical KV block than the input sequence length,
+        # to prove the write_only_paged_attention guard is reachable through the
+        # full model (not just the raw cache layer) and fails clearly instead of
+        # silently writing into the wrong physical block.
+        cfg = LlamaConfig(
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            hidden_size=32,
+            intermediate_size=64,
+            vocab_size=VOCAB_SIZE,
+            max_position_embeddings=CTX_LEN,
+        )
+        model = LlamaForCausalLM(cfg).eval()
+        qeff = QEFFAutoModelForCausalLM(model)
+        qeff.transform(
+            ctx_len=CTX_LEN,
+            seq_len=CTX_LEN,
+            qaic_config={"enable_blocking": True, "blocking_mode": "kv_paged", "num_kv_blocks": 4},
+        )
+
+        block_size = 4  # deliberately smaller than seq_len below
+        seq_len = 8  # seq_len > block_size
+        head_dim = cfg.hidden_size // cfg.num_attention_heads
+        past_key_values = tuple(
+            (
+                torch.zeros(1, cfg.num_key_value_heads, block_size, head_dim),
+                torch.zeros(1, cfg.num_key_value_heads, block_size, head_dim),
+            )
+            for _ in range(cfg.num_hidden_layers)
+        )
+
+        with pytest.raises(
+            NotImplementedError, match="write_only_paged_attention only supports writing within a single KV block"
+        ):
+            qeff.model(
+                input_ids=torch.randint(0, VOCAB_SIZE, (1, seq_len)),
+                position_ids=torch.arange(seq_len).unsqueeze(0),
+                past_key_values=past_key_values,
+                block_table=torch.tensor([[0]]),
+                slot_id=torch.tensor([0]),
+                use_cache=True,
+            )
+
+    def test_transform_consumes_gdn_chunk_size_from_qaic_config(self):
+        """GDN chunk size is sourced from qaic_config and applied via gated-delta transform."""
+        from QEfficient.base import modeling_qeff
+
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+
+        with (
+            patch.object(
+                modeling_qeff.GatedDeltaConfigTransform, "apply", return_value=(qeff.model, True)
+            ) as gated_apply,
+            patch.object(modeling_qeff.OptimizedMoETransform, "apply", return_value=(qeff.model, False)) as moe_apply,
+        ):
+            qeff.transform(
+                ctx_len=32,
+                seq_len=8,
+                bs=1,
+                prefill_seq_len=8,
+                qaic_config={"gdn_chunk_size": 4},
+            )
+
+        gated_apply.assert_called_once_with(qeff.model, gated_delta_config={"chunk_size": 4})
+        assert "gdn_chunk_size" not in moe_apply.call_args.kwargs
+
+    def test_transform_allows_gdn_chunk_larger_than_prefill_length(self):
+        """No transform-time prefill-length check exists for GDN chunk size in qaic_config."""
+        from QEfficient.base import modeling_qeff
+
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+
+        with patch.object(
+            modeling_qeff.GatedDeltaConfigTransform, "apply", return_value=(qeff.model, True)
+        ) as gated_apply:
+            qeff.transform(ctx_len=32, seq_len=8, bs=1, prefill_seq_len=8, qaic_config={"gdn_chunk_size": 16})
+
+        gated_apply.assert_called_once_with(qeff.model, gated_delta_config={"chunk_size": 16})
+
+    def test_transform_defaults_gdn_chunk_size_to_internal_default(self):
+        """Without qaic_config, transform sends no gated-delta chunk override."""
+        from QEfficient.base import modeling_qeff
+
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+
+        with patch.object(
+            modeling_qeff.GatedDeltaConfigTransform, "apply", return_value=(qeff.model, False)
+        ) as gated_apply:
+            qeff.transform(ctx_len=32, seq_len=8, bs=1, prefill_seq_len=8)
+
+        gated_apply.assert_called_once_with(qeff.model, gated_delta_config=None)
 
 
 @pytest.mark.cpu_only
@@ -237,3 +642,743 @@ class TestQEFFBaseModelGetOnnxPath:
         onnx_path_1 = qeff.get_onnx_path()
         onnx_path_2 = qeff.get_onnx_path()
         assert str(onnx_path_1) == str(onnx_path_2)
+
+
+def _bounds_to_layer_counts(bounds: List[int], total_layers: int) -> List[int]:
+    """Convert exclusive-upper-bound list from _layer_partition_bounds to per-partition layer counts."""
+    pts = [0] + bounds + [total_layers]
+    return [pts[i + 1] - pts[i] for i in range(len(pts) - 1)]
+
+
+def _build_synthetic_gpt2_onnx(num_layers: int, out_path: Path) -> None:
+    """Write a minimal ONNX graph whose nodes carry 'h.N' transformer-layer names.
+
+    The graph has topology: embed_tokens -> h.0/* -> h.1/* -> ... -> lm_head.
+    No external data or weights are needed.  generate_disagg_mdp_partition_config
+    parses node names via _get_layer_num, so this is sufficient to exercise the
+    ONNX strategy end-to-end without loading a real model.
+    """
+    nodes: List[Any] = []
+    nodes.append(helper.make_node("Identity", inputs=["input_ids"], outputs=["embed_out"], name="embed_tokens"))
+    prev_out = "embed_out"
+    for layer_idx in range(num_layers):
+        attn_out = f"attn_out_{layer_idx}"
+        mlp_out = f"mlp_out_{layer_idx}"
+        nodes.append(helper.make_node("Identity", inputs=[prev_out], outputs=[attn_out], name=f"h.{layer_idx}/attn"))
+        nodes.append(helper.make_node("Identity", inputs=[attn_out], outputs=[mlp_out], name=f"h.{layer_idx}/mlp"))
+        prev_out = mlp_out
+    nodes.append(helper.make_node("Identity", inputs=[prev_out], outputs=["logits"], name="lm_head"))
+
+    graph = helper.make_graph(
+        nodes,
+        "synthetic_gpt2_graph",
+        [helper.make_tensor_value_info("input_ids", TensorProto.FLOAT, [1, 8])],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 8, 500])],
+    )
+    onnx_model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.save(onnx_model, str(out_path))
+
+
+def _build_synthetic_qwen_mdp_onnx(out_path: Path) -> None:
+    """Write a small Qwen-shaped graph with compiler-visible external values."""
+    initializers = [
+        helper.make_tensor("model.layers.0.linear_attn._ones_lower", TensorProto.FLOAT, [1], [1.0]),
+        helper.make_tensor("model.layers.1.linear_attn._ones_lower", TensorProto.FLOAT, [1], [1.0]),
+    ]
+    inputs = [
+        helper.make_tensor_value_info("hidden_states", TensorProto.FLOAT, [1, 1]),
+        helper.make_tensor_value_info("recurrent_state.0", TensorProto.FLOAT, [1]),
+        helper.make_tensor_value_info("recurrent_state.1", TensorProto.FLOAT, [1]),
+        # Ordinary external parameters are not compiler partition nodes.
+        helper.make_tensor_value_info("model.layers.0.self_attn.q_proj.weight", TensorProto.FLOAT, [1, 1]),
+        # Weight-free MoE expert tensors are compiler-visible graph values and
+        # must follow their decoder layer's MDP partition.
+        helper.make_tensor_value_info("model.layers.0.mlp.experts.moe_weights.gate", TensorProto.FLOAT, [1, 1]),
+        helper.make_tensor_value_info("model.layers.0.mlp.experts.moe_weights.up", TensorProto.FLOAT, [1, 1]),
+        helper.make_tensor_value_info("model.layers.0.mlp.experts.moe_weights.down", TensorProto.FLOAT, [1, 1]),
+        helper.make_tensor_value_info("model.layers.1.mlp.experts.moe_weights.gate", TensorProto.FLOAT, [1, 1]),
+        helper.make_tensor_value_info("model.layers.1.mlp.experts.moe_weights.up", TensorProto.FLOAT, [1, 1]),
+        helper.make_tensor_value_info("model.layers.1.mlp.experts.moe_weights.down", TensorProto.FLOAT, [1, 1]),
+    ]
+    nodes = [
+        helper.make_node(
+            "Identity",
+            inputs=["hidden_states"],
+            outputs=["layer_0_output"],
+            name="/model/layers.0/decoder",
+        ),
+        helper.make_node(
+            "Identity",
+            inputs=["layer_0_output"],
+            outputs=["logits"],
+            name="/model/layers.1/decoder",
+        ),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "synthetic_qwen_mdp_graph",
+        inputs,
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1])],
+        initializer=initializers,
+    )
+    onnx.save(onnx.helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), str(out_path))
+
+
+def _fake_subprocess_run(command: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    """Monkeypatch for subprocess.run: create compile artifacts requested by the command."""
+    binary_dir: Optional[Path] = None
+    dump_path: Optional[Path] = None
+    onnx_path: Optional[Path] = None
+    for arg in command:
+        if arg.startswith("-aic-binary-dir="):
+            binary_dir = Path(arg.split("=", 1)[1])
+        elif arg.startswith("-mdp-dump-partition-config="):
+            dump_path = Path(arg.split("=", 1)[1])
+        elif arg.startswith("-m="):
+            onnx_path = Path(arg.split("=", 1)[1])
+    if binary_dir is not None:
+        binary_dir.mkdir(parents=True, exist_ok=True)
+        (binary_dir / "programqpc.bin").write_bytes(b"FAKE_QPC")
+    if dump_path is not None:
+        node_names: List[str] = []
+        if onnx_path is not None:
+            model = onnx.load(onnx_path, load_external_data=False)
+            node_names = [node.name for node in model.graph.node if node.name]
+        dump_path.parent.mkdir(parents=True, exist_ok=True)
+        dump_path.write_text(json.dumps({"partitions": [{"nodeList": node_names}]}))
+    return subprocess.CompletedProcess(args=command, returncode=0, stdout=b"", stderr=b"")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.mdp
+class TestMdpLayerPartitionBounds:
+    """Unit tests for _layer_partition_bounds balanced remainder distribution (ONNX strategy only)."""
+
+    def test_generic_decoder_callsite_uses_model_layer_input(self):
+        """GPT-OSS repeated-subgraph callsites expose their layer in weight inputs."""
+        assert (
+            _get_layer_num_from_inputs(
+                ["embedding", "model.layers.3.input_layernorm.weight", "model.layers.3.self_attn.q_proj.weight"]
+            )
+            == 3
+        )
+
+    def test_8_layers_3_partitions_counts(self):
+        """8 layers / 3 partitions -> layer counts [3, 3, 2]."""
+        bounds = _layer_partition_bounds(8, 3)
+        counts = _bounds_to_layer_counts(bounds, 8)
+        assert counts == [3, 3, 2], f"Expected [3, 3, 2], got {counts}"
+
+    def test_10_layers_4_partitions_counts(self):
+        """10 layers / 4 partitions -> layer counts [2, 3, 3, 2]."""
+        bounds = _layer_partition_bounds(10, 4)
+        counts = _bounds_to_layer_counts(bounds, 10)
+        assert counts == [2, 3, 3, 2], f"Expected [2, 3, 3, 2], got {counts}"
+
+    def test_max_minus_min_le_1_for_8_3(self):
+        """max - min layer count <= 1 for 8/3 case (balanced distribution invariant)."""
+        counts = _bounds_to_layer_counts(_layer_partition_bounds(8, 3), 8)
+        assert max(counts) - min(counts) <= 1
+
+    def test_max_minus_min_le_1_for_10_4(self):
+        """max - min layer count <= 1 for 10/4 case (balanced distribution invariant)."""
+        counts = _bounds_to_layer_counts(_layer_partition_bounds(10, 4), 10)
+        assert max(counts) - min(counts) <= 1
+
+    def test_last_partition_receives_base_allocation_8_3(self):
+        """Last partition receives only the base (floor) allocation for 8/3."""
+        num_layers, num_partitions = 8, 3
+        base = num_layers // num_partitions
+        counts = _bounds_to_layer_counts(_layer_partition_bounds(num_layers, num_partitions), num_layers)
+        assert counts[-1] == base, f"Expected last partition to have base={base}, got {counts[-1]}"
+
+    def test_last_partition_receives_base_allocation_10_4(self):
+        """Last partition receives only the base (floor) allocation for 10/4."""
+        num_layers, num_partitions = 10, 4
+        base = num_layers // num_partitions
+        counts = _bounds_to_layer_counts(_layer_partition_bounds(num_layers, num_partitions), num_layers)
+        assert counts[-1] == base, f"Expected last partition to have base={base}, got {counts[-1]}"
+
+    def test_remainder_goes_to_middle_partitions_for_10_4(self):
+        """Remainder layers (2) go to middle partitions (indices 1 and 2) before index 0 for 10/4."""
+        bounds = _layer_partition_bounds(10, 4)
+        counts = _bounds_to_layer_counts(bounds, 10)
+        base = 10 // 4
+        middle_extras = sum(1 for c in counts[1:-1] if c > base)
+        first_extras = 1 if counts[0] > base else 0
+        assert middle_extras == 2, f"Expected 2 middle partitions with extra layer, got {middle_extras}"
+        assert first_extras == 0, f"Expected first partition to have base count, got {counts[0]}"
+
+    def test_evenly_divisible_has_zero_spread_12_4(self):
+        """12 layers / 4 partitions divides evenly; all counts equal base."""
+        counts = _bounds_to_layer_counts(_layer_partition_bounds(12, 4), 12)
+        assert counts == [3, 3, 3, 3], f"Expected [3, 3, 3, 3], got {counts}"
+
+    def test_two_partition_remainder_goes_to_first_5_2(self):
+        """5 layers / 2 partitions -> [3, 2]: remainder goes to first (no middle zone)."""
+        counts = _bounds_to_layer_counts(_layer_partition_bounds(5, 2), 5)
+        assert counts == [3, 2], f"Expected [3, 2], got {counts}"
+
+    def test_bounds_length_equals_num_partitions_minus_one(self):
+        """_layer_partition_bounds returns a list of length num_partitions - 1."""
+        for num_layers, num_partitions in [(8, 3), (10, 4), (12, 4), (5, 2)]:
+            bounds = _layer_partition_bounds(num_layers, num_partitions)
+            assert len(bounds) == num_partitions - 1, (
+                f"Expected {num_partitions - 1} bounds for {num_layers}/{num_partitions}, got {len(bounds)}"
+            )
+
+    def test_total_layers_preserved(self):
+        """Sum of per-partition layer counts equals num_layers for all test cases."""
+        for num_layers, num_partitions in [(8, 3), (10, 4), (12, 4), (5, 2), (9, 4)]:
+            counts = _bounds_to_layer_counts(_layer_partition_bounds(num_layers, num_partitions), num_layers)
+            assert sum(counts) == num_layers, (
+                f"Expected sum={num_layers} for {num_layers}/{num_partitions}, got {sum(counts)}"
+            )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.mdp
+class TestMdpExternalGraphValues:
+    """Cover compiler-visible graph values omitted by NodeProto-only enumeration."""
+
+    def test_intersection_keeps_layer_scoped_initializers_and_retained_states(self, tmp_path, caplog):
+        """Qwen compiler-dump values remain in their decoder-layer partition."""
+        onnx_path = tmp_path / "qwen_mdp.onnx"
+        compiler_dump_path = tmp_path / "compiler_dump.json"
+        _build_synthetic_qwen_mdp_onnx(onnx_path)
+        compiler_dump_path.write_text(
+            json.dumps(
+                {
+                    "partitions": [
+                        {
+                            "nodeList": [
+                                "recurrent_state.0",
+                                "model.layers.0.linear_attn._ones_lower",
+                                "model.layers.0.mlp.experts.moe_weights.gate",
+                                "model.layers.0.mlp.experts.moe_weights.up",
+                                "model.layers.0.mlp.experts.moe_weights.down",
+                                "/model/layers.0/decoder",
+                                "recurrent_state.1",
+                                "model.layers.1.linear_attn._ones_lower",
+                                "model.layers.1.mlp.experts.moe_weights.gate",
+                                "model.layers.1.mlp.experts.moe_weights.up",
+                                "model.layers.1.mlp.experts.moe_weights.down",
+                                "/model/layers.1/decoder",
+                                "compiler_generated_only",
+                            ]
+                        }
+                    ]
+                }
+            )
+        )
+
+        with caplog.at_level(logging.WARNING, logger="QEfficient.compile.mdp_generator"):
+            mdp = generate_disagg_mdp_intersection_config(
+                onnx_path=str(onnx_path),
+                compiler_dump_path=str(compiler_dump_path),
+                num_devices=2,
+                num_partitions=2,
+                num_layers=2,
+                num_cores=4,
+            )
+
+        assert mdp["partitions"][0]["nodeList"] == [
+            "recurrent_state.0",
+            "model.layers.0.mlp.experts.moe_weights.gate",
+            "model.layers.0.mlp.experts.moe_weights.up",
+            "model.layers.0.mlp.experts.moe_weights.down",
+            "model.layers.0.linear_attn._ones_lower",
+            "/model/layers.0/decoder",
+        ]
+        assert mdp["partitions"][1]["nodeList"] == [
+            "recurrent_state.1",
+            "model.layers.1.mlp.experts.moe_weights.gate",
+            "model.layers.1.mlp.experts.moe_weights.up",
+            "model.layers.1.mlp.experts.moe_weights.down",
+            "model.layers.1.linear_attn._ones_lower",
+            "/model/layers.1/decoder",
+        ]
+        assert "model.layers.0.self_attn.q_proj.weight" not in {
+            name for partition in mdp["partitions"] for name in partition["nodeList"]
+        }
+        assert "1 compiler-dump nodes not found in QEff MDP" in caplog.text
+        assert "compiler_generated_only" in caplog.text
+
+
+@pytest.mark.cpu_only
+@pytest.mark.mdp
+class TestMdpCompileIntegration:
+    """CPU-only compile integration tests for the ONNX MDP strategy.
+
+    Uses a synthetic ONNX graph (no HF Hub download) and monkeypatches
+    subprocess.run so no real qaic-compile binary is invoked.
+    """
+
+    @pytest.fixture()
+    def compile_workspace(self, tmp_path: Path):
+        """Provide a workspace with a synthetic ONNX and an empty compile directory."""
+        onnx_path = tmp_path / "model.onnx"
+        _build_synthetic_gpt2_onnx(num_layers=2, out_path=onnx_path)
+        compile_dir = tmp_path / "compile_out"
+        compile_dir.mkdir(parents=True, exist_ok=True)
+        return tmp_path, onnx_path, compile_dir
+
+    def test_compile_rejects_empty_programqpc(self, compile_workspace):
+        _, onnx_path, compile_dir = compile_workspace
+        model_hf, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model_hf)
+
+        def _write_empty_qpc(command, **kwargs):
+            binary_dir = next(
+                Path(argument.split("=", 1)[1]) for argument in command if argument.startswith("-aic-binary-dir=")
+            )
+            binary_dir.mkdir(parents=True, exist_ok=True)
+            (binary_dir / "programqpc.bin").touch()
+            return subprocess.CompletedProcess(args=command, returncode=0, stdout=b"", stderr=b"")
+
+        with (
+            patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_write_empty_qpc),
+            pytest.raises(RuntimeError, match="non-empty QPC"),
+        ):
+            qeff._compile(onnx_path=str(onnx_path), compile_dir=str(compile_dir))
+
+    def test_compile_rebuilds_empty_cached_programqpc(self, compile_workspace):
+        _, onnx_path, compile_dir = compile_workspace
+        model_hf, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model_hf)
+        compile_kwargs = {"onnx_path": str(onnx_path), "compile_dir": str(compile_dir)}
+
+        with patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run):
+            qeff._compile(**compile_kwargs)
+        (qeff.qpc_path / "programqpc.bin").write_bytes(b"")
+
+        with patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run) as compile_mock:
+            qeff._compile(**compile_kwargs)
+
+        assert compile_mock.call_count == 1
+        assert (qeff.qpc_path / "programqpc.bin").stat().st_size > 0
+
+    def _run_mdp_compile(
+        self,
+        compile_workspace,
+        mdp_ts_num_devices: int = 4,
+        mdp_num_partitions: int = 2,
+        mdp_strategy: str = "onnx",
+    ) -> tuple:
+        """Build QEFFAutoModelForCausalLM, monkeypatch subprocess, run compile, return artifacts."""
+        tmp_path, onnx_path, compile_dir = compile_workspace
+        model_hf, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model_hf)
+
+        with patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run):
+            qeff._compile(
+                onnx_path=str(onnx_path),
+                compile_dir=str(compile_dir),
+                mdp_ts_num_devices=mdp_ts_num_devices,
+                mdp_num_partitions=mdp_num_partitions,
+                mdp_strategy=mdp_strategy,
+            )
+
+        return compile_dir, onnx_path, qeff
+
+    def test_mdp_disagg_json_is_created(self, compile_workspace):
+        """mdp_disagg_4d_2p.json is written to compile_dir when mdp_num_partitions=2."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        disagg_files = list(compile_dir.glob("mdp_disagg_4d_2p.json"))
+        assert len(disagg_files) == 1, "Expected exactly one mdp_disagg_4d_2p.json in compile_dir"
+
+    def test_mdp_disagg_json_has_two_partitions(self, compile_workspace):
+        """mdp_disagg_4d_2p.json contains exactly two partitions."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        disagg_path = compile_dir / "mdp_disagg_4d_2p.json"
+        with open(disagg_path) as fh:
+            mdp_data = json.load(fh)
+        assert len(mdp_data["partitions"]) == 2
+
+    def test_mdp_disagg_partition0_devices_are_0_1(self, compile_workspace):
+        """Partition0 in mdp_disagg_4d_2p.json is assigned devices [0, 1]."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        with open(compile_dir / "mdp_disagg_4d_2p.json") as fh:
+            mdp_data = json.load(fh)
+        partition0_device_ids = [d["deviceId"] for d in mdp_data["partitions"][0]["devices"]]
+        assert partition0_device_ids == [0, 1], f"Expected [0, 1], got {partition0_device_ids}"
+
+    def test_mdp_disagg_partition1_devices_are_2_3(self, compile_workspace):
+        """Partition1 in mdp_disagg_4d_2p.json is assigned devices [2, 3]."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        with open(compile_dir / "mdp_disagg_4d_2p.json") as fh:
+            mdp_data = json.load(fh)
+        partition1_device_ids = [d["deviceId"] for d in mdp_data["partitions"][1]["devices"]]
+        assert partition1_device_ids == [2, 3], f"Expected [2, 3], got {partition1_device_ids}"
+
+    def test_hashed_compile_params_command_references_mdp_json(self, compile_workspace):
+        """-mdp-load-partition-config flag in hashed_compile_params.json points at the disagg JSON."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        hashed_path = next(compile_dir.glob("**/hashed_compile_params.json"), None)
+        assert hashed_path is not None, "hashed_compile_params.json not found under compile_dir"
+        with open(hashed_path) as fh:
+            hashed = json.load(fh)
+        command_str = " ".join(str(c) for c in hashed["command"])
+        assert "-mdp-load-partition-config=" in command_str, (
+            "-mdp-load-partition-config flag missing from compile command"
+        )
+        assert "mdp_disagg_4d_2p.json" in command_str, (
+            "mdp_disagg_4d_2p.json not referenced in -mdp-load-partition-config"
+        )
+
+    def test_hashed_compile_params_contains_mdp_num_partitions(self, compile_workspace):
+        """hashed_compile_params.json records mdp_num_partitions=2."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        hashed_path = next(compile_dir.glob("**/hashed_compile_params.json"), None)
+        assert hashed_path is not None, "hashed_compile_params.json not found under compile_dir"
+        with open(hashed_path) as fh:
+            hashed = json.load(fh)
+        assert hashed.get("mdp_num_partitions") == 2, (
+            f"Expected mdp_num_partitions=2, got {hashed.get('mdp_num_partitions')}"
+        )
+
+    def test_hashed_compile_params_contains_mdp_strategy_onnx(self, compile_workspace):
+        """hashed_compile_params.json records mdp_strategy='onnx'."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        hashed_path = next(compile_dir.glob("**/hashed_compile_params.json"), None)
+        assert hashed_path is not None, "hashed_compile_params.json not found under compile_dir"
+        with open(hashed_path) as fh:
+            hashed = json.load(fh)
+        assert hashed.get("mdp_strategy") == "onnx", f"Expected mdp_strategy='onnx', got {hashed.get('mdp_strategy')}"
+
+    def test_hashed_compile_params_contains_mdp_ts_json(self, compile_workspace):
+        """hashed_compile_params.json records mdp_ts_json (the generated MDP dict)."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        hashed_path = next(compile_dir.glob("**/hashed_compile_params.json"), None)
+        assert hashed_path is not None, "hashed_compile_params.json not found under compile_dir"
+        with open(hashed_path) as fh:
+            hashed = json.load(fh)
+        assert "mdp_ts_json" in hashed, "mdp_ts_json key missing from hashed_compile_params.json"
+        assert hashed["mdp_ts_json"] is not None, "mdp_ts_json value is None in hashed_compile_params.json"
+        assert "partitions" in hashed["mdp_ts_json"], "mdp_ts_json missing 'partitions' key"
+
+    def test_qconfig_compiler_config_contains_mdp_num_partitions(self, compile_workspace):
+        """qconfig.json compiler_config contains mdp_num_partitions=2."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        qconfig_path = next(compile_dir.glob("**/qconfig.json"), None)
+        assert qconfig_path is not None, "qconfig.json not found under compile_dir"
+        with open(qconfig_path) as fh:
+            qconfig = json.load(fh)
+        compiler_cfg = qconfig.get("qpc_config", {}).get("compiler_config", {})
+        assert compiler_cfg.get("mdp_num_partitions") == 2, (
+            f"Expected mdp_num_partitions=2 in qconfig compiler_config, got {compiler_cfg.get('mdp_num_partitions')}"
+        )
+
+    def test_qconfig_compiler_config_contains_mdp_strategy_onnx(self, compile_workspace):
+        """qconfig.json compiler_config contains mdp_strategy='onnx'."""
+        compile_dir, _, _ = self._run_mdp_compile(compile_workspace)
+        qconfig_path = next(compile_dir.glob("**/qconfig.json"), None)
+        assert qconfig_path is not None, "qconfig.json not found under compile_dir"
+        with open(qconfig_path) as fh:
+            qconfig = json.load(fh)
+        compiler_cfg = qconfig.get("qpc_config", {}).get("compiler_config", {})
+        assert compiler_cfg.get("mdp_strategy") == "onnx", (
+            f"Expected mdp_strategy='onnx' in qconfig compiler_config, got {compiler_cfg.get('mdp_strategy')}"
+        )
+
+    def test_compile_artifacts_writes_replay_without_invoking_compiler(self, tmp_path):
+        onnx_path = tmp_path / "model.onnx"
+        npi_path = tmp_path / "node_precision_info.yaml"
+        compile_root = tmp_path / "compile"
+        compile_dir = None
+
+        try:
+            _build_synthetic_gpt2_onnx(num_layers=2, out_path=onnx_path)
+            npi_path.write_text("FP32NodeInstanceNames: []\n")
+            model_hf, _ = make_tiny_gpt2()
+            qeff = QEFFAutoModelForCausalLM(model_hf)
+
+            with patch("QEfficient.base.modeling_qeff.subprocess.run") as compiler_run:
+                compile_dir = qeff._compile(
+                    onnx_path=str(onnx_path),
+                    compile_dir=str(compile_root),
+                    specializations=[{"batch_size": 1, "seq_len": 8, "ctx_len": 32}],
+                    custom_io={"input_ids": "int64"},
+                    node_precision_info=str(npi_path),
+                    artifacts=True,
+                )
+
+            compiler_run.assert_not_called()
+            assert compile_dir == qeff.compile_artifacts_path
+            assert qeff.qpc_path is None
+            replay_script = compile_dir / "qaic-compile.sh"
+            assert replay_script.is_file()
+            assert replay_script.stat().st_mode & 0o111
+            subprocess.run(["bash", "-n", replay_script], check=True)
+            assert (compile_dir / "specializations.json").is_file()
+            assert (compile_dir / "custom_io.yaml").is_file()
+            assert (compile_dir / "hashed_compile_params.json").is_file()
+            assert (compile_dir / npi_path.name).read_text() == npi_path.read_text()
+            replay_command = replay_script.read_text()
+            assert 'cd -- "$(dirname -- "$0")"' in replay_command
+            assert "-aic-binary-dir=qpc" in replay_command
+            assert f"-node-precision-info={npi_path.name}" in replay_command
+            assert "-artifacts" not in replay_command
+            assert str(tmp_path) not in replay_command
+            assert not (compile_dir / "qpc").exists()
+        finally:
+            if compile_dir is not None:
+                shutil.rmtree(compile_dir, ignore_errors=True)
+            shutil.rmtree(compile_root, ignore_errors=True)
+            onnx_path.unlink(missing_ok=True)
+            npi_path.unlink(missing_ok=True)
+
+    def test_user_mdp_compiler_dump_path_is_deprecated(self, compile_workspace):
+        """User-provided compiler dumps are deprecated and ignored in favor of auto-generation."""
+        _, onnx_path, compile_dir = compile_workspace
+        model_hf, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model_hf)
+        user_dump_path = compile_dir / "compiler_dump.json"
+
+        with (
+            patch("QEfficient.base.modeling_qeff.logger.warning") as warning_mock,
+            patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run) as run_mock,
+        ):
+            qeff._compile(
+                onnx_path=str(onnx_path),
+                compile_dir=str(compile_dir),
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                mdp_strategy="intersection",
+                mdp_compiler_dump_path=str(user_dump_path),
+            )
+
+        command_strs = [" ".join(str(arg) for arg in call.args[0]) for call in run_mock.call_args_list]
+        warning_mock.assert_called_once()
+        assert "mdp_compiler_dump_path is deprecated and no longer used" in warning_mock.call_args.args[0]
+        assert str(user_dump_path) not in " ".join(command_strs)
+        assert any("/mdp_" in command_str for command_str in command_strs)
+        assert any("tmp_mdp_compiler_dump_4d_2p.json" in command_str for command_str in command_strs)
+
+    def test_intersection_mdp_dump_reuses_compile_command(self, compile_workspace):
+        """Auto-generated compiler dumps are derived from the final compiler-facing command."""
+        _, onnx_path, compile_dir = compile_workspace
+        model_hf, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model_hf)
+
+        with patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run) as run_mock:
+            qeff._compile(
+                onnx_path=str(onnx_path),
+                compile_dir=str(compile_dir),
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                mdp_strategy="intersection",
+                use_onnx_subfunctions=True,
+                specializations=[{"batch_size": 1, "seq_len": 8, "ctx_len": 32}],
+                custom_io={"input_ids": "float16"},
+                aic_hw_version="ai100",
+                retained_state=True,
+                convert_to_fp16=True,
+                mxfp6_matmul=True,
+                aic_num_cores=16,
+                split_model_io=True,
+                mos=1,
+                aic_enable_depth_first=True,
+            )
+
+        dump_commands = [
+            call.args[0]
+            for call in run_mock.call_args_list
+            if any(str(arg).startswith("-mdp-dump-partition-config=") for arg in call.args[0])
+        ]
+        final_commands = [
+            call.args[0]
+            for call in run_mock.call_args_list
+            if any(str(arg).startswith("-aic-binary-dir=") for arg in call.args[0])
+        ]
+        assert len(dump_commands) == 1
+        assert len(final_commands) == 1
+
+        dump_command = dump_commands[0]
+        final_command = final_commands[0]
+        dump_command_str = " ".join(str(arg) for arg in dump_command)
+        final_command_str = " ".join(str(arg) for arg in final_command)
+
+        for expected in [
+            "/opt/qti-aic/exec/qaic-compile",
+            "-aic-hw",
+            "-aic-hw-version=ai100",
+            f"-m={onnx_path}",
+            "-retained-state",
+            "-convert-to-fp16",
+            "-mxfp6-matmul",
+            "-aic-num-cores=16",
+            "-split-model-io",
+            "-mos=1",
+            "-aic-enable-depth-first",
+            "-sub-functions",
+        ]:
+            assert expected in dump_command_str
+            assert expected in final_command_str
+
+        dump_mdp_flags = [arg for arg in dump_command if str(arg).startswith("-mdp-dump-partition-config=")]
+        assert len(dump_mdp_flags) == 1
+        dump_path = Path(str(dump_mdp_flags[0]).split("=", 1)[1])
+        mdp_dir = dump_path.parent
+        assert mdp_dir.parent == compile_dir
+        assert mdp_dir.name.startswith("mdp_")
+        assert dump_path.is_file()
+        assert (mdp_dir / "specializations.json").is_file()
+        assert (mdp_dir / "custom_io.yaml").is_file()
+        assert (mdp_dir / "mdp_disagg_4d_2p.json").is_file()
+
+        assert f"-network-specialization-config={mdp_dir / 'specializations.json'}" in dump_command_str
+        assert f"-custom-IO-list-file={mdp_dir / 'custom_io.yaml'}" in dump_command_str
+
+        final_specialization_flags = [
+            arg for arg in final_command if str(arg).startswith("-network-specialization-config=")
+        ]
+        final_custom_io_flags = [arg for arg in final_command if str(arg).startswith("-custom-IO-list-file=")]
+        assert len(final_specialization_flags) == 1
+        assert len(final_custom_io_flags) == 1
+        assert str(compile_dir / "qpc-") in final_specialization_flags[0]
+        assert final_specialization_flags[0].endswith("/specializations.json")
+        assert str(compile_dir / "qpc-") in final_custom_io_flags[0]
+        assert final_custom_io_flags[0].endswith("/custom_io.yaml")
+
+        assert f"-mdp-dump-partition-config={mdp_dir / 'tmp_mdp_compiler_dump_4d_2p.json'}" in dump_command_str
+        assert "-mdp-load-partition-config=" not in dump_command_str
+        assert "-aic-binary-dir=" not in dump_command_str
+        assert "-mdp-dump-partition-config=" not in final_command_str
+        assert f"-mdp-load-partition-config={mdp_dir / 'mdp_disagg_4d_2p.json'}" in final_command_str
+        assert "-aic-binary-dir=" in final_command_str
+
+    @pytest.mark.parametrize(
+        ("custom_io", "expected_io"),
+        [
+            ({"past_key.0": "bfloat16", "input_ids": "float16"}, {"input_ids": "float16"}),
+            ({"past_key.0": "bfloat16"}, None),
+            ({"input_ids": "float16"}, {"input_ids": "float16"}),
+        ],
+    )
+    def test_custom_io_drops_bfloat16_entries(self, compile_workspace, custom_io, expected_io):
+        """Compiler custom IO contains only non-bfloat16 entries."""
+        _, onnx_path, compile_dir = compile_workspace
+        model_hf, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model_hf)
+
+        with patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run) as run_mock:
+            qeff._compile(
+                onnx_path=str(onnx_path),
+                compile_dir=str(compile_dir),
+                custom_io=custom_io,
+            )
+
+        final_command = next(
+            call.args[0]
+            for call in run_mock.call_args_list
+            if any(str(arg).startswith("-aic-binary-dir=") for arg in call.args[0])
+        )
+        custom_io_flags = [arg for arg in final_command if str(arg).startswith("-custom-IO-list-file=")]
+        if expected_io is None:
+            assert custom_io_flags == []
+        else:
+            assert len(custom_io_flags) == 1
+            custom_io_path = Path(str(custom_io_flags[0]).split("=", 1)[1])
+            assert custom_io_path.read_text() == " - IOName: input_ids\n   Precision: float16\n\n"
+
+    def test_mdp_compiler_dump_hash_changes_with_custom_io(self, compile_workspace):
+        """Different custom_io creates a different mdp_<hash> dump directory."""
+        _, onnx_path, compile_dir = compile_workspace
+        command = ["/opt/qti-aic/exec/qaic-compile", "-aic-hw", f"-m={onnx_path}"]
+
+        with patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run):
+            fp16_dump = generate_mdp_compiler_dump(
+                compile_dir=compile_dir,
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                compile_command=command,
+                custom_io={"input_ids": "float16"},
+            )
+            int8_dump = generate_mdp_compiler_dump(
+                compile_dir=compile_dir,
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                compile_command=command,
+                custom_io={"input_ids": "int8"},
+            )
+
+        assert Path(fp16_dump).parent != Path(int8_dump).parent
+        assert Path(fp16_dump).parent.name.startswith("mdp_")
+        assert Path(int8_dump).parent.name.startswith("mdp_")
+
+    def test_mdp_compiler_dump_hash_changes_with_specializations(self, compile_workspace):
+        """Different specializations creates a different mdp_<hash> dump directory."""
+        _, onnx_path, compile_dir = compile_workspace
+        command = ["/opt/qti-aic/exec/qaic-compile", "-aic-hw", f"-m={onnx_path}"]
+
+        with patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run):
+            seq8_dump = generate_mdp_compiler_dump(
+                compile_dir=compile_dir,
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                compile_command=command,
+                specializations=[{"batch_size": 1, "seq_len": 8, "ctx_len": 32}],
+            )
+            seq16_dump = generate_mdp_compiler_dump(
+                compile_dir=compile_dir,
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                compile_command=command,
+                specializations=[{"batch_size": 1, "seq_len": 16, "ctx_len": 32}],
+            )
+
+        assert Path(seq8_dump).parent != Path(seq16_dump).parent
+        assert Path(seq8_dump).parent.name.startswith("mdp_")
+        assert Path(seq16_dump).parent.name.startswith("mdp_")
+
+    def test_mdp_compiler_dump_hash_changes_with_compile_command(self, compile_workspace):
+        """Different compiler command inputs create different mdp_<hash> dump directories."""
+        _, onnx_path, compile_dir = compile_workspace
+        base_command = ["/opt/qti-aic/exec/qaic-compile", "-aic-hw", f"-m={onnx_path}"]
+        fp16_command = base_command + ["-convert-to-fp16"]
+
+        with patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run):
+            base_dump = generate_mdp_compiler_dump(
+                compile_dir=compile_dir,
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                compile_command=base_command,
+            )
+            fp16_dump = generate_mdp_compiler_dump(
+                compile_dir=compile_dir,
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                compile_command=fp16_command,
+            )
+
+        assert Path(base_dump).parent != Path(fp16_dump).parent
+        assert Path(base_dump).parent.name.startswith("mdp_")
+        assert Path(fp16_dump).parent.name.startswith("mdp_")
+
+    def test_mdp_compiler_dump_reuses_same_hash_dir_for_same_inputs(self, compile_workspace):
+        """Same dump inputs reuse the same mdp_<hash> dump and skip subprocess rerun."""
+        _, onnx_path, compile_dir = compile_workspace
+        command = ["/opt/qti-aic/exec/qaic-compile", "-aic-hw", f"-m={onnx_path}"]
+
+        with patch("QEfficient.base.modeling_qeff.subprocess.run", side_effect=_fake_subprocess_run) as run_mock:
+            first_dump = generate_mdp_compiler_dump(
+                compile_dir=compile_dir,
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                compile_command=command,
+                specializations=[{"batch_size": 1, "seq_len": 8, "ctx_len": 32}],
+                custom_io={"input_ids": "float16"},
+            )
+            second_dump = generate_mdp_compiler_dump(
+                compile_dir=compile_dir,
+                mdp_ts_num_devices=4,
+                mdp_num_partitions=2,
+                compile_command=command,
+                specializations=[{"batch_size": 1, "seq_len": 8, "ctx_len": 32}],
+                custom_io={"input_ids": "float16"},
+            )
+
+        assert first_dump == second_dump
+        assert Path(first_dump).parent.name.startswith("mdp_")
+        assert run_mock.call_count == 1

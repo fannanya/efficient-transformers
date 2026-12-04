@@ -11,8 +11,8 @@ Covers:
   - QEFFTransformersBase: __repr__, quantization config guard
   - QEFFAutoModelForCausalLM: logic methods (build_prefill_specialization,
     build_decode_specialization, check_and_get_num_speculative_tokens,
-    prefill, get_seq_len_and_handle_specialized_prefill_model),
-    compile validation errors, generate TypeError
+    prefill), export prefill seq len handling, compile validation errors,
+    generate TypeError
   - QEFFAutoModelForSequenceClassification: init, get_model_config, export
   - QEFFAutoModel: init (with/without pooling), get_model_config, export,
     pytorch_feature_generate, generate TypeError
@@ -24,8 +24,10 @@ All tests run on CPU only and are safe for parallel execution.
 Run with: pytest tests/unit_test/models/test_modeling_auto_cpu.py -n auto -v
 """
 
+import logging
 import os
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -43,6 +45,7 @@ from transformers import (
     WhisperForConditionalGeneration,
 )
 
+from QEfficient.blocking.attention_blocking import AttentionBlockingConfig, BlockingMode
 from QEfficient.transformers.models.modeling_auto import (
     MultimodalUtilityMixin,
     QEFFAutoModel,
@@ -50,6 +53,8 @@ from QEfficient.transformers.models.modeling_auto import (
     QEFFAutoModelForCTC,
     QEFFAutoModelForSequenceClassification,
     QEFFAutoModelForSpeechSeq2Seq,
+    _QEffAutoModelForImageTextToTextDualQPC,
+    _QEFFAutoModelForImageTextToTextSingleQPC,
 )
 
 # ---------------------------------------------------------------------------
@@ -59,6 +64,7 @@ from QEfficient.transformers.models.modeling_auto import (
 VOCAB_SIZE = 500
 CTX_LEN = 32
 SEQ_LEN = 8
+UNSUPPORTED_WEIGHT_FREE_WARNING = "weight_free=True is only supported for QEFFAutoModelForCausalLM"
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +229,95 @@ class TestQEFFTransformersBase:
         qeff = QEFFAutoModelForCausalLM(model)
         assert qeff is not None
 
+    @pytest.mark.parametrize(
+        ("wrapper_cls", "model_factory"),
+        [
+            pytest.param(QEFFAutoModelForSequenceClassification, make_tiny_bert_seq_cls, id="sequence-classification"),
+            pytest.param(QEFFAutoModelForSpeechSeq2Seq, make_tiny_whisper, id="speech-seq2seq"),
+            pytest.param(QEFFAutoModelForCTC, make_tiny_wav2vec2, id="ctc"),
+        ],
+    )
+    def test_from_pretrained_disables_unsupported_weight_free(self, wrapper_cls, model_factory, monkeypatch, caplog):
+        """Non-CausalLM from_pretrained paths warn and do not forward weight_free."""
+        captured_kwargs = {}
+
+        def fake_from_pretrained(_model_id, *args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return model_factory()[0]
+
+        monkeypatch.setattr(wrapper_cls._hf_auto_class, "from_pretrained", fake_from_pretrained)
+        caplog.set_level(logging.WARNING, logger="QEfficient")
+
+        qeff_model = wrapper_cls.from_pretrained("dummy-model", weight_free=True)
+
+        assert "weight_free" not in captured_kwargs
+        assert qeff_model._weight_free is False
+        assert UNSUPPORTED_WEIGHT_FREE_WARNING in caplog.text
+        assert wrapper_cls.__name__ in caplog.text
+
+    @pytest.mark.parametrize(
+        ("wrapper_cls", "model_factory"),
+        [
+            pytest.param(QEFFAutoModelForSequenceClassification, make_tiny_bert_seq_cls, id="sequence-classification"),
+            pytest.param(QEFFAutoModelForSpeechSeq2Seq, make_tiny_whisper, id="speech-seq2seq"),
+            pytest.param(QEFFAutoModelForCTC, make_tiny_wav2vec2, id="ctc"),
+        ],
+    )
+    def test_direct_init_disables_unsupported_weight_free(self, wrapper_cls, model_factory, caplog):
+        """Direct construction disables weight-free mode for unsupported wrappers."""
+        caplog.set_level(logging.WARNING, logger="QEfficient")
+
+        qeff_model = wrapper_cls(model_factory()[0], weight_free=True)
+
+        assert qeff_model._weight_free is False
+        assert UNSUPPORTED_WEIGHT_FREE_WARNING in caplog.text
+        assert wrapper_cls.__name__ in caplog.text
+
+    def test_causal_lm_direct_init_preserves_weight_free(self, caplog):
+        """CausalLM remains the only wrapper that accepts weight_free=True."""
+        caplog.set_level(logging.WARNING, logger="QEfficient")
+
+        qeff_model = QEFFAutoModelForCausalLM(make_tiny_llama()[0], weight_free=True)
+
+        assert qeff_model._weight_free is True
+        assert UNSUPPORTED_WEIGHT_FREE_WARNING not in caplog.text
+
+    def test_embedding_direct_init_preserves_weight_free(self):
+        """Embedding models retain weight-free mode for Dynamo export."""
+        qeff_model = QEFFAutoModel(make_tiny_bert()[0], weight_free=True)
+
+        assert qeff_model._weight_free is True
+
+    def test_embedding_export_defaults_to_dynamo_in_weight_free_mode(self, monkeypatch):
+        """Weight-free embedding export supplies Dynamo-compatible dynamic inputs."""
+        qeff_model = QEFFAutoModel(make_tiny_bert()[0], weight_free=True)
+        captured = {}
+
+        def fake_export(example_inputs, **kwargs):
+            captured["example_inputs"] = example_inputs
+            captured.update(kwargs)
+            return "embedding.onnx"
+
+        monkeypatch.setattr(qeff_model, "_export", fake_export)
+        qeff_model.export(dynamo=False)
+
+        assert captured["dynamo"] is True
+        assert captured["dynamic_axes"] == {
+            "input_ids": {0: "batch_size", 1: "seq_len"},
+            "attention_mask": {0: "batch_size", 1: "seq_len"},
+        }
+        assert captured["example_inputs"]["input_ids"].shape[0] >= 2
+
+    def test_direct_init_keeps_dtype_and_torch_dtype_in_sync(self):
+        """Direct wrappers must not leave config.dtype stale for weight-free export."""
+        model, cfg = make_tiny_llama()
+        cfg.dtype = torch.float16
+
+        qeff_model = QEFFAutoModelForCausalLM(model, weight_free=True, dtype=torch.float32)
+
+        assert qeff_model.model.config.torch_dtype is torch.float32
+        assert qeff_model.model.config.dtype is torch.float32
+
 
 # ---------------------------------------------------------------------------
 # Stage 2: QEFFAutoModelForCausalLM — logic methods
@@ -320,6 +415,17 @@ class TestQEFFAutoModelForCausalLMLogic:
         qeff = QEFFAutoModelForCausalLM(model)
         spec = qeff.build_prefill_specialization(prefill_seq_len=32, ctx_len=128, batch_size=1)
         assert all(v is not None for v in spec.values())
+
+    def test_build_prefill_specialization_names_seq_len_one_as_decode(self):
+        """The prefill_seq_len=1 compile convention is decode-only unless prefill_only=True."""
+        model, cfg = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+
+        decode = qeff.build_prefill_specialization(prefill_seq_len=1, ctx_len=64, batch_size=1)
+        prefill = qeff.build_prefill_specialization(prefill_seq_len=1, ctx_len=64, batch_size=1, prefill_only=True)
+
+        assert decode["_graph_name"] == "Decode"
+        assert prefill["_graph_name"] == "Prefill"
 
     # --- build_decode_specialization ---
 
@@ -458,6 +564,43 @@ class TestQEFFAutoModelForCausalLMCompileValidation:
         with pytest.raises(TypeError, match="prefill_only"):
             qeff.compile(prefill_seq_len=32, ctx_len=128, prefill_only="yes")
 
+    @pytest.mark.parametrize(
+        ("compile_kwargs", "expected_graph_names"),
+        [
+            pytest.param({"prefill_seq_len": 32}, ["Prefill", "Decode"], id="combined"),
+            pytest.param({"prefill_only": True, "prefill_seq_len": 32}, ["Prefill"], id="prefill-only"),
+            pytest.param({"prefill_only": False, "prefill_seq_len": 32}, ["Decode"], id="explicit-decode-nonunit"),
+            pytest.param({"prefill_seq_len": 1}, ["Decode"], id="implicit-unit-decode"),
+            pytest.param({"prefill_only": False, "prefill_seq_len": 1}, ["Decode"], id="explicit-unit-decode"),
+        ],
+    )
+    def test_weight_free_compile_allows_supported_modes(
+        self, tmp_path, monkeypatch, compile_kwargs, expected_graph_names
+    ):
+        """weight_free=True allows compile modes outside the unsupported disaggregated boundary."""
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model, weight_free=True)
+        onnx_path = tmp_path / "model.onnx"
+        onnx_path.write_bytes(b"fake")
+        captured_kwargs = {}
+
+        def fake_compile(**kwargs):
+            captured_kwargs.update(kwargs)
+            return tmp_path / "qpc"
+
+        monkeypatch.setattr(qeff, "_compile", fake_compile)
+
+        qpc_path = qeff.compile(
+            onnx_path=str(onnx_path),
+            compile_dir=str(tmp_path),
+            ctx_len=128,
+            **compile_kwargs,
+        )
+
+        assert qpc_path == tmp_path / "qpc"
+        assert captured_kwargs["prefill_only"] == compile_kwargs.get("prefill_only")
+        assert [spec["_graph_name"] for spec in captured_kwargs["specializations"]] == expected_graph_names
+
     def test_compile_prefill_only_true_continuous_batching_requires_kv_cache_batch_size(self):
         """compile raises ValueError when prefill_only=True + continuous_batching=True + no kv_cache_batch_size."""
         model, cfg = make_tiny_gpt2()
@@ -481,48 +624,231 @@ class TestQEFFAutoModelForCausalLMCompileValidation:
         with pytest.raises(NotImplementedError):
             qeff.generate(tokenizer=tokenizer, prompts=["Hello"], runtime_ai100=False)
 
+    def test_compile_gptoss_prefill_only_forces_chunking(self, tmp_path, monkeypatch, caplog):
+        """gpt_oss prefill-only compile always passes enable_chunking=True downstream."""
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+        qeff.model.config.model_type = "gpt_oss"
+        onnx_path = tmp_path / "model.onnx"
+        onnx_path.write_bytes(b"fake")
+        captured_kwargs = {}
+
+        def fake_compile(**kwargs):
+            captured_kwargs.update(kwargs)
+            return tmp_path / "qpc"
+
+        monkeypatch.setattr(qeff, "_compile", fake_compile)
+        caplog.set_level(logging.WARNING, logger="QEfficient")
+
+        qeff.compile(
+            onnx_path=str(onnx_path),
+            compile_dir=str(tmp_path),
+            prefill_seq_len=32,
+            ctx_len=128,
+            prefill_only=True,
+            enable_chunking=False,
+        )
+
+        assert captured_kwargs["enable_chunking"] is True
+        assert captured_kwargs["specializations"][0]["_graph_name"] == "Prefill"
+        assert "chunking is always enabled for prefill-only mode" in caplog.text
+
+    def test_compile_ignores_public_mdp_ts_num_devices(self, tmp_path, monkeypatch, caplog):
+        """compile ignores public mdp_ts_num_devices and derives it from num_devices."""
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+        onnx_path = tmp_path / "model.onnx"
+        onnx_path.write_bytes(b"fake")
+        captured_kwargs = {}
+
+        def fake_compile(**kwargs):
+            captured_kwargs.update(kwargs)
+            return tmp_path / "qpc"
+
+        monkeypatch.setattr(qeff, "_compile", fake_compile)
+        caplog.set_level(logging.WARNING, logger="QEfficient")
+
+        qeff.compile(
+            onnx_path=str(onnx_path),
+            compile_dir=str(tmp_path),
+            prefill_seq_len=8,
+            ctx_len=32,
+            num_devices=4,
+            mdp_num_partitions=2,
+            mdp_ts_num_devices=99,
+        )
+
+        assert captured_kwargs["mdp_ts_num_devices"] == 4
+        assert captured_kwargs["mdp_num_partitions"] == 2
+        assert "`mdp_ts_num_devices` passed to compile() is ignored" in caplog.text
+
 
 # ---------------------------------------------------------------------------
-# Stage 4: QEFFAutoModelForCausalLM — get_seq_len_and_handle_specialized_prefill_model
+# Stage 4: QEFFAutoModelForCausalLM — export prefill seq len handling
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.cpu_only
 @pytest.mark.causal_lm
-class TestQEFFAutoModelForCausalLMGetSeqLen:
-    """Tests for get_seq_len_and_handle_specialized_prefill_model."""
+class TestQEFFAutoModelForCausalLMExportPrefillSeqLen:
+    """Tests for specialized prefill seq len handling inside export()."""
 
-    def test_enable_chunking_returns_constant(self):
-        """With enable_chunking=True, returns ONNX_EXPORT_EXAMPLE_SEQ_LEN."""
+    @staticmethod
+    def _make_specialized_qeff(model_type="gpt_oss"):
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+        qeff.model.config.model_type = model_type
+        setattr(qeff, "_QEFFAutoModelForCausalLM__update_prefill_transform", lambda *args, **kwargs: None)
+        return qeff
+
+    @staticmethod
+    def _capture_export(qeff, **export_kwargs):
+        captured = {}
+
+        def fake_export(example_inputs, output_names=None, dynamic_axes=None, export_dir=None, **kwargs):
+            captured["example_inputs"] = example_inputs
+            captured["output_names"] = output_names
+            captured["dynamic_axes"] = dynamic_axes
+            captured["export_dir"] = export_dir
+            captured["kwargs"] = kwargs
+            return "/tmp/fake.onnx"
+
+        qeff._export = fake_export
+        assert qeff.export(**export_kwargs) == "/tmp/fake.onnx"
+        return captured
+
+    def test_chunked_specialized_prefill_uses_default_export_seq_len_without_prefill_seq_len(self):
+        """With enable_chunking=True and no prefill_seq_len, export uses ONNX_EXPORT_EXAMPLE_SEQ_LEN."""
         from QEfficient.utils.constants import ONNX_EXPORT_EXAMPLE_SEQ_LEN
 
-        model, cfg = make_tiny_gpt2()
-        qeff = QEFFAutoModelForCausalLM(model)
-        result = qeff.get_seq_len_and_handle_specialized_prefill_model(prefill_seq_len=None, enable_chunking=True)
-        assert result == ONNX_EXPORT_EXAMPLE_SEQ_LEN
+        qeff = self._make_specialized_qeff()
+
+        captured = self._capture_export(qeff, prefill_only=True, prefill_seq_len=None, enable_chunking=True)
+
+        assert captured["example_inputs"]["input_ids"].shape[1] == ONNX_EXPORT_EXAMPLE_SEQ_LEN
         assert qeff.hash_params.get("prefill_only") is True
         assert qeff.hash_params.get("chunking") is True
 
-    def test_no_prefill_seq_len_no_env_var_raises_value_error(self):
-        """Without prefill_seq_len and NUM_Q_BLOCKS env var, raises ValueError."""
-        model, cfg = make_tiny_gpt2()
-        qeff = QEFFAutoModelForCausalLM(model)
-        # Ensure env var is not set
-        os.environ.pop("NUM_Q_BLOCKS", None)
-        with pytest.raises(ValueError, match="prefill_seq_len"):
-            qeff.get_seq_len_and_handle_specialized_prefill_model(prefill_seq_len=None, enable_chunking=False)
+    def test_chunked_specialized_prefill_uses_prefill_seq_len_when_larger_than_default(self):
+        """Chunked specialized prefill export uses the requested prefill length when it is larger."""
+        qeff = self._make_specialized_qeff()
 
-    def test_prefill_seq_len_not_divisible_raises_value_error(self):
-        """prefill_seq_len not divisible by block_size raises ValueError."""
+        captured = self._capture_export(qeff, prefill_only=True, prefill_seq_len=512, enable_chunking=True)
+
+        assert captured["example_inputs"]["input_ids"].shape[1] == 512
+
+    def test_expert_parallel_keeps_default_export_seq_len_when_divisible_by_num_packed_chunks(self):
+        """Expert-parallel export leaves seq_len unchanged when it is already divisible by packed chunks."""
+        from QEfficient.transformers.moe.flavours import MoEFlavour
+        from QEfficient.utils.constants import ONNX_EXPORT_EXAMPLE_SEQ_LEN
+
+        qeff = self._make_specialized_qeff(model_type="qwen3_moe")
+        qeff.hash_params["moe_prefill_flavour"] = MoEFlavour.EXPERT_PARALLEL
+        qeff.hash_params["moe_prefill_num_packed_chunks"] = 2
+
+        captured = self._capture_export(qeff, prefill_only=True, prefill_seq_len=None, enable_chunking=True)
+
+        assert captured["example_inputs"]["input_ids"].shape[1] == ONNX_EXPORT_EXAMPLE_SEQ_LEN
+
+    def test_expert_parallel_rounds_export_seq_len_to_multiple_of_num_packed_chunks(self):
+        """Expert-parallel export chooses an input seq len divisible by num_packed_chunks."""
+        from QEfficient.transformers.moe.flavours import MoEFlavour
+        from QEfficient.utils.constants import ONNX_EXPORT_EXAMPLE_SEQ_LEN
+
+        num_packed_chunks = 3
+        qeff = self._make_specialized_qeff(model_type="qwen3_moe")
+        qeff.hash_params["moe_prefill_flavour"] = MoEFlavour.EXPERT_PARALLEL
+        qeff.hash_params["moe_prefill_num_packed_chunks"] = num_packed_chunks
+
+        captured = self._capture_export(qeff, prefill_only=True, prefill_seq_len=None, enable_chunking=True)
+        export_seq_len = captured["example_inputs"]["input_ids"].shape[1]
+
+        assert export_seq_len >= ONNX_EXPORT_EXAMPLE_SEQ_LEN
+        assert export_seq_len % num_packed_chunks == 0
+
+    @pytest.mark.parametrize("blocking_mode", [BlockingMode.KV, BlockingMode.KV_HEADPAR])
+    def test_kv_blocking_decode_keeps_single_token_export_shape(self, blocking_mode):
+        """KV blocking partitions cache data, not decode query tokens."""
+        qeff = self._make_specialized_qeff(model_type="qwen3_moe")
+        qeff.model.get_onnx_export_seq_len = lambda **kwargs: 1
+        qeff.hash_params["blocking_kwargs"] = AttentionBlockingConfig(
+            mode=blocking_mode,
+            num_kv_blocks=8,
+            ctx_len=CTX_LEN,
+        )
+
+        captured = self._capture_export(qeff, prefill_seq_len=1)
+
+        assert captured["example_inputs"]["input_ids"].shape[1] == 1
+
+    def test_query_blocking_pads_export_shape_to_query_block_count(self):
+        """Query-axis blocking still receives a divisible export sequence length."""
+        qeff = self._make_specialized_qeff(model_type="qwen3_moe")
+        qeff.model.get_onnx_export_seq_len = lambda **kwargs: 1
+        qeff.hash_params["blocking_kwargs"] = AttentionBlockingConfig(
+            mode=BlockingMode.QKV,
+            num_kv_blocks=8,
+            num_q_blocks=8,
+            ctx_len=CTX_LEN,
+        )
+
+        captured = self._capture_export(qeff, prefill_seq_len=1)
+
+        assert captured["example_inputs"]["input_ids"].shape[1] == 8
+
+    def test_paged_kv_export_uses_single_kv_block_shape(self):
+        """Paged KV attention exports one physical cache block per token input."""
+        qeff = self._make_specialized_qeff(model_type="qwen3_moe")
+        qeff.model.get_onnx_export_seq_len = lambda **kwargs: 1
+        qeff.hash_params["blocking_kwargs"] = AttentionBlockingConfig(
+            mode=BlockingMode.KV,
+            num_kv_blocks=8,
+            ctx_len=CTX_LEN,
+            paged_attention=True,
+        )
+
+        captured = self._capture_export(qeff, prefill_seq_len=1)
+
+        assert captured["example_inputs"]["input_ids"].shape[1] == 4
+        batch_size = captured["example_inputs"]["input_ids"].shape[0]
+        assert captured["example_inputs"]["block_table"].shape == (batch_size, 8)
+        assert captured["example_inputs"]["slot_id"].shape == (batch_size,)
+
+    @pytest.mark.skip(
+        reason="GPT-OSS non-chunked prefill-only export is disabled; requests are forced to chunked prefill."
+    )
+    def test_no_prefill_seq_len_no_env_var_raises_value_error(self, monkeypatch):
+        """GPT-OSS non-chunked prefill export requires a valid prefill_seq_len."""
+        qeff = self._make_specialized_qeff()
+        monkeypatch.delenv("NUM_Q_BLOCKS", raising=False)
+        with pytest.raises(ValueError, match="prefill_seq_len"):
+            qeff.export(prefill_only=True, prefill_seq_len=None, enable_chunking=False)
+
+    @pytest.mark.skip(
+        reason="GPT-OSS non-chunked prefill-only export is disabled; requests are forced to chunked prefill."
+    )
+    def test_prefill_seq_len_not_divisible_raises_value_error(self, monkeypatch):
+        """GPT-OSS non-chunked prefill export validates block-size divisibility."""
         from QEfficient.utils.constants import GPT_OSS_PREFILL_Q_BLOCK_SIZE
 
-        model, cfg = make_tiny_gpt2()
-        qeff = QEFFAutoModelForCausalLM(model)
-        os.environ.pop("NUM_Q_BLOCKS", None)
-        # Use a value that is NOT divisible by block_size
+        qeff = self._make_specialized_qeff()
+        monkeypatch.delenv("NUM_Q_BLOCKS", raising=False)
         bad_seq_len = GPT_OSS_PREFILL_Q_BLOCK_SIZE + 1
         with pytest.raises(ValueError):
-            qeff.get_seq_len_and_handle_specialized_prefill_model(prefill_seq_len=bad_seq_len, enable_chunking=False)
+            qeff.export(prefill_only=True, prefill_seq_len=bad_seq_len, enable_chunking=False)
+
+    def test_chunked_gpt_oss_prefill_export_bypasses_non_chunked_validation(self):
+        """GPT-OSS chunked prefill export does not use the non-chunked q-block validation path."""
+        qeff = self._make_specialized_qeff()
+
+        def raise_if_called(prefill_seq_len=None):
+            raise AssertionError("chunked export should not use non-chunked GPT-OSS validation")
+
+        qeff.handle_gpt_oss_env_variable_legacy_burden = raise_if_called
+
+        captured = self._capture_export(qeff, prefill_only=True, prefill_seq_len=None, enable_chunking=True)
+
+        assert captured["example_inputs"]["input_ids"].shape[1] > 0
 
 
 # ---------------------------------------------------------------------------
@@ -564,7 +890,6 @@ class TestQEFFAutoModelForSequenceClassification:
     @pytest.mark.slow
     def test_export_produces_onnx_file(self, tmp_export_dir):
         """export produces a valid ONNX file."""
-        import os
 
         model, cfg = make_tiny_bert_seq_cls()
         qeff = QEFFAutoModelForSequenceClassification(model)
@@ -648,10 +973,27 @@ class TestQEFFAutoModel:
         assert qeff is not None
 
     def test_init_sets_use_cache_true(self):
-        """__init__ sets model.base_model.config.use_cache=True."""
+        """__init__ sets use_cache based on model architecture.
+
+        Decoder or encoder-decoder models (is_decoder=True or is_encoder_decoder=True)
+        require KV-cache and therefore get use_cache=True.
+        Encoder-only models (e.g. BERT) do not use a KV-cache, so use_cache is
+        explicitly set to None to avoid forcing cache mode on architectures that
+        do not support it (needed after the transformers upgrade that added RoBERTa
+        support alongside BERT).
+        """
+        # --- Encoder-only model (BERT): use_cache must be None ---
         model, cfg = make_tiny_bert()
         qeff = QEFFAutoModel(model)
-        assert qeff.model.base_model.config.use_cache is True
+        # BERT has is_decoder=False and is_encoder_decoder=False, so cache mode
+        # is intentionally disabled.
+        assert qeff.model.base_model.config.use_cache is None
+
+        # --- Decoder model: use_cache must be True ---
+        decoder_model, decoder_cfg = make_tiny_bert()
+        decoder_model.config.is_decoder = True
+        qeff_decoder = QEFFAutoModel(decoder_model)
+        assert qeff_decoder.model.base_model.config.use_cache is True
 
     def test_get_model_config_returns_dict(self):
         """get_model_config returns the model's config as a dict."""
@@ -670,8 +1012,6 @@ class TestQEFFAutoModel:
         """pytorch_feature_generate runs the model and returns output."""
         model, cfg = make_tiny_bert()
         qeff = QEFFAutoModel(model)
-        # _write_io_dir must be initialised before calling pytorch_feature_generate directly
-        qeff._write_io_dir = None
         inputs = {
             "input_ids": torch.zeros((1, SEQ_LEN), dtype=torch.int64),
             "attention_mask": torch.ones((1, SEQ_LEN), dtype=torch.int64),
@@ -705,7 +1045,6 @@ class TestQEFFAutoModel:
     @pytest.mark.slow
     def test_export_produces_onnx_file(self, tmp_export_dir):
         """export produces a valid ONNX file."""
-        import os
 
         model, cfg = make_tiny_bert()
         qeff = QEFFAutoModel(model)
@@ -948,7 +1287,6 @@ class TestQEFFAutoModelForCTC:
     @pytest.mark.slow
     def test_export_produces_onnx_file(self, tmp_export_dir):
         """export produces a valid ONNX file."""
-        import os
 
         model, cfg = make_tiny_wav2vec2()
         qeff = QEFFAutoModelForCTC(model)
@@ -980,5 +1318,323 @@ class TestQEFFAutoModelForCTC:
         qeff = QEFFAutoModelForCTC(model)
         onnx_path = qeff.export(export_dir=str(tmp_export_dir))
         onnx_model = onnx.load(str(onnx_path))
-        output_names = {out.name for out in onnx_model.graph.output}
-        assert "logits" in output_names
+        output_names_ctc = {out.name for out in onnx_model.graph.output}
+        assert "logits" in output_names_ctc
+
+
+# ---------------------------------------------------------------------------
+# TLM multi-spec specialization unit tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.cpu_only
+@pytest.mark.causal_lm
+class TestTLMMultiSpecSpecializations:
+    """Tests for the multi-spec decode specialization API (num_speculative_tokens as list)."""
+
+    # ---- build_decode_specialization (multi-spec) ----
+
+    def test_build_decode_spec_for_k_seq_len(self):
+        """build_decode_specialization sets seq_len = num_speculative_tokens+1 for TLM."""
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model)
+        qeff.is_tlm = True
+        for k in [0, 1, 3, 7]:
+            spec = qeff.build_decode_specialization(
+                num_speculative_tokens=k, ctx_len=128, batch_size=1, kv_cache_batch_size=1, prefill_seq_len=32
+            )
+            assert spec is not None
+            assert spec["seq_len"] == k + 1
+
+    def test_build_decode_spec_for_k_num_logits_to_keep(self):
+        """build_decode_specialization sets num_logits_to_keep = num_speculative_tokens+1 for TLM."""
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model)
+        qeff.is_tlm = True
+        for k in [0, 1, 3]:
+            spec = qeff.build_decode_specialization(
+                num_speculative_tokens=k, ctx_len=128, batch_size=1, kv_cache_batch_size=1, prefill_seq_len=32
+            )
+            assert spec["num_logits_to_keep"] == k + 1
+
+    def test_build_decode_spec_for_k_returns_none_when_duplicate_prefill(self):
+        """Returns None when seq_len == prefill_seq_len and no continuous batching."""
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model)
+        qeff.is_tlm = True
+        # num_speculative_tokens=0 → seq_len=1 == prefill_seq_len=1 → should be None
+        spec = qeff.build_decode_specialization(
+            num_speculative_tokens=0, ctx_len=128, batch_size=1, kv_cache_batch_size=1, prefill_seq_len=1
+        )
+        assert spec is None
+
+    def test_build_decode_spec_for_k_not_none_with_continuous_batching(self):
+        """Returns spec even when seq_len == prefill_seq_len if continuous_batching is enabled."""
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model, continuous_batching=True)
+        qeff.is_tlm = True
+        # num_speculative_tokens=0 → seq_len=1 == prefill_seq_len=1, but CB is True → should not be None
+        spec = qeff.build_decode_specialization(
+            num_speculative_tokens=0,
+            ctx_len=128,
+            batch_size=1,
+            kv_cache_batch_size=2,
+            full_batch_size=2,
+            prefill_seq_len=1,
+        )
+        assert spec is not None
+
+    # ---- compile() specialization count via mock ----
+
+    def test_compile_list_produces_correct_spec_count(self):
+        """compile(num_speculative_tokens=[0, 3]) → 1 prefill + 2 decode specializations."""
+        from unittest.mock import patch
+
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model, qaic_config={"speculative_model_type": "target"})
+        captured = {}
+
+        with patch.object(
+            type(qeff),
+            "_compile",
+            side_effect=lambda *args, **kw: (
+                captured.update({"specializations": kw.get("specializations")}) or "/fake/qpc"
+            ),
+        ):
+            qeff.compile(prefill_seq_len=32, ctx_len=128, num_speculative_tokens=[0, 3])
+
+        assert captured.get("specializations") is not None, "_compile was not reached"
+        specs = captured["specializations"]
+        decode_specs = [s for s in specs if s.get("seq_len", 0) != 32]
+        assert len(decode_specs) == 2, f"Expected 2 decode specs, got {len(decode_specs)}: {specs}"
+
+    def test_compile_deduplication(self):
+        """compile(num_speculative_tokens=[3, 3, 3]) → only one decode spec for K=3."""
+        from unittest.mock import patch
+
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model, qaic_config={"speculative_model_type": "target"})
+        captured = {}
+
+        with patch.object(
+            type(qeff),
+            "_compile",
+            side_effect=lambda *args, **kw: (
+                captured.update({"specializations": kw.get("specializations")}) or "/fake/qpc"
+            ),
+        ):
+            qeff.compile(prefill_seq_len=32, ctx_len=128, num_speculative_tokens=[3, 3, 3])
+
+        assert captured.get("specializations") is not None, "_compile was not reached"
+        specs = captured["specializations"]
+        decode_specs = [s for s in specs if s.get("seq_len", 0) != 32]
+        assert len(decode_specs) == 1, f"Expected 1 decode spec (deduplicated), got: {decode_specs}"
+        assert decode_specs[0]["seq_len"] == 4
+
+    def test_compile_sorting(self):
+        """compile(num_speculative_tokens=[3, 1, 2]) → decode specs in ascending seq_len order."""
+        from unittest.mock import patch
+
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model, qaic_config={"speculative_model_type": "target"})
+        captured = {}
+
+        with patch.object(
+            type(qeff),
+            "_compile",
+            side_effect=lambda *args, **kw: (
+                captured.update({"specializations": kw.get("specializations")}) or "/fake/qpc"
+            ),
+        ):
+            qeff.compile(prefill_seq_len=32, ctx_len=128, num_speculative_tokens=[3, 1, 2])
+
+        assert captured.get("specializations") is not None, "_compile was not reached"
+        specs = captured["specializations"]
+        decode_specs = [s for s in specs if s.get("seq_len", 0) != 32]
+        assert len(decode_specs) == 3
+        seq_lens = [s["seq_len"] for s in decode_specs]
+        assert seq_lens == sorted(seq_lens), f"Decode specs not in sorted order: {seq_lens}"
+
+    def test_compile_int_backward_compat(self):
+        """compile(num_speculative_tokens=3) as plain int still works (treated as [3])."""
+        from unittest.mock import patch
+
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model, qaic_config={"speculative_model_type": "target"})
+        captured = {}
+
+        with patch.object(
+            type(qeff),
+            "_compile",
+            side_effect=lambda *args, **kw: (
+                captured.update({"specializations": kw.get("specializations")}) or "/fake/qpc"
+            ),
+        ):
+            qeff.compile(prefill_seq_len=32, ctx_len=128, num_speculative_tokens=3)
+
+        assert captured.get("specializations") is not None, "_compile was not reached"
+        specs = captured["specializations"]
+        decode_specs = [s for s in specs if s.get("seq_len", 0) != 32]
+        assert len(decode_specs) == 1, f"Expected 1 decode spec for int input, got: {decode_specs}"
+        assert decode_specs[0]["seq_len"] == 4  # k=3 → seq_len=4
+
+    def test_compile_int_zero_backward_compat(self):
+        """compile(num_speculative_tokens=0) as plain scalar int still works (treated as [0])."""
+        from unittest.mock import patch
+
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model, qaic_config={"speculative_model_type": "target"})
+        captured = {}
+
+        with patch.object(
+            type(qeff),
+            "_compile",
+            side_effect=lambda *args, **kw: (
+                captured.update({"specializations": kw.get("specializations")}) or "/fake/qpc"
+            ),
+        ):
+            qeff.compile(prefill_seq_len=32, ctx_len=128, num_speculative_tokens=0)
+
+        assert captured.get("specializations") is not None, "_compile was not reached"
+        specs = captured["specializations"]
+        decode_specs = [s for s in specs if s.get("seq_len", 0) != 32]
+        assert len(decode_specs) == 1, f"Expected 1 decode spec for scalar 0, got: {decode_specs}"
+        assert decode_specs[0]["seq_len"] == 1  # k=0 → seq_len=1
+
+
+@pytest.mark.cpu_only
+class TestArtifactsGenerationAPIs:
+    def test_single_qpc_compile_generates_requested_npi_file(self, tmp_path):
+        onnx_path = tmp_path / "model.onnx"
+        npi_path = tmp_path / "model_minimax_npi.yaml"
+        model = SimpleNamespace(
+            config=SimpleNamespace(torch_dtype=torch.float32),
+            generate_npi_file=MagicMock(return_value=str(npi_path)),
+            get_output_names=MagicMock(return_value=[]),
+            get_specializations=MagicMock(side_effect=lambda **kwargs: ([{}], kwargs)),
+        )
+        qeff = object.__new__(_QEFFAutoModelForImageTextToTextSingleQPC)
+        qeff.model = model
+        qeff.ccl_enabled = False
+        qeff.comp_ctx_lengths_prefill = None
+        qeff.comp_ctx_lengths_decode = None
+        qeff._compile = MagicMock(return_value=tmp_path / "qpc")
+
+        qeff.compile(onnx_path=str(onnx_path), node_precision_info=True)
+
+        model.generate_npi_file.assert_called_once_with(str(onnx_path))
+        assert qeff._compile.call_args.kwargs["node_precision_info"] == str(npi_path)
+
+    def test_causal_lm_compile_artifacts_reaches_base_compile(self, tmp_path):
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+        expected = tmp_path / "qpc"
+        with patch.object(qeff, "_compile", return_value=expected) as compile_model:
+            result = qeff.compile(prefill_seq_len=8, ctx_len=32, artifacts=True)
+        assert result == expected
+        assert compile_model.call_args.kwargs["artifacts"] is True
+
+    def test_causal_lm_proxy_writes_artifact_bundle(self, tmp_path):
+        import numpy as np
+
+        class FakeTokenizer:
+            padding_side = "right"
+            pad_token_id = 0
+            eos_token_id = 0
+
+            def __call__(self, prompt, return_tensors, padding, max_length=None):
+                del prompt, return_tensors
+                input_ids = np.array([[1, 2]], dtype=np.int64)
+                attention_mask = np.ones_like(input_ids)
+                if padding == "max_length":
+                    pad_width = max_length - input_ids.shape[1]
+                    input_ids = np.pad(input_ids, ((0, 0), (0, pad_width)))
+                    attention_mask = np.pad(attention_mask, ((0, 0), (0, pad_width)))
+                return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model, enable_proxy=True)
+        compile_dir = qeff.compile(
+            compile_dir=tmp_path,
+            prefill_seq_len=8,
+            ctx_len=32,
+            artifacts=True,
+            offload_pt_weights=False,
+        )
+        io_dir = qeff.generate(tokenizer=FakeTokenizer(), prompts=["hello"], artifacts=True)
+
+        assert compile_dir == qeff.compile_artifacts_path
+        assert (compile_dir / "qaic-compile.sh").is_file()
+        assert (io_dir / "aic_batch_io.json").is_file()
+
+    def test_causal_lm_artifacts_delegates_without_runtime(self, tmp_path):
+        model, _ = make_tiny_gpt2()
+        qeff = QEFFAutoModelForCausalLM(model)
+        qeff.qpc_path = tmp_path / "qpc"
+        expected = tmp_path / "io"
+        with patch(
+            "QEfficient.transformers.models.modeling_auto.write_causal_lm_runner_bundle",
+            return_value=expected,
+        ) as writer:
+            result = qeff.generate(tokenizer=MagicMock(), prompts=["hello"], artifacts=True)
+        assert result == expected
+        writer.assert_called_once()
+
+    def test_single_qpc_vlm_artifacts_delegates_without_runtime(self, tmp_path):
+        model = SimpleNamespace()
+        expected = tmp_path / "io"
+        with patch(
+            "QEfficient.transformers.models.modeling_auto.write_single_qpc_vlm_runner_bundle",
+            return_value=expected,
+        ) as writer:
+            result = _QEFFAutoModelForImageTextToTextSingleQPC.generate(
+                model,
+                processor=MagicMock(),
+                images=["image"],
+                prompts=["prompt"],
+                artifacts=True,
+            )
+        assert result == expected
+        writer.assert_called_once()
+
+    def test_dual_qpc_vlm_artifacts_delegates_without_runtime(self, tmp_path):
+        model = SimpleNamespace()
+        expected = tmp_path / "io"
+        with patch(
+            "QEfficient.transformers.models.modeling_auto.write_dual_qpc_vlm_runner_bundle",
+            return_value=expected,
+        ) as writer:
+            result = _QEffAutoModelForImageTextToTextDualQPC.generate(
+                model,
+                processor=MagicMock(),
+                images=["image"],
+                prompts=["prompt"],
+                skip_lang=True,
+                artifacts=True,
+            )
+        assert result == expected
+        writer.assert_called_once()
+
+
+class TestDeepseekIntegerFloorDivision:
+    def test_dynamo_export_preserves_position_index_dtype(self):
+        from QEfficient.transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+            _nonnegative_integer_floor_div,
+        )
+
+        class FloorDivision(torch.nn.Module):
+            def forward(self, position):
+                return _nonnegative_integer_floor_div(position, 4)
+
+        position = torch.tensor([0, 3, 4, 7], dtype=torch.int64)
+        exported = torch.export.export(FloorDivision(), (position,)).module()
+        position_node = next(node for node in exported.graph.nodes if node.op == "placeholder")
+        division_node = next(
+            node
+            for node in exported.graph.nodes
+            if node.op == "call_function" and node.target == torch.ops.aten.div.Tensor_mode
+        )
+
+        assert division_node.args[0] is position_node
+        assert division_node.meta["val"].dtype == torch.int64
+        torch.testing.assert_close(exported(position), torch.tensor([0, 0, 1, 1], dtype=torch.int64))

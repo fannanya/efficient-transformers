@@ -15,8 +15,9 @@ from transformers.models.llava.modeling_llava import (
 )
 
 from QEfficient.utils._utils import IOInfo
-from QEfficient.utils.logging_utils import logger
+from QEfficient.utils.logging_utils import QEFFLogger
 
+logger = QEFFLogger.get_logger("MODEL")
 BS = 1
 FBS = 4
 NUM_CHANNEL = 3
@@ -28,7 +29,8 @@ class QEFFLlavaEncoderWrapper(nn.Module):
     def __init__(self, model):
         super().__init__()
         self.model = model
-        self.model.vision_model = self.model.vision_tower
+        self.config = model.config
+        self.model.vision_model = self.model.model.vision_tower
 
     def get_submodules_for_export(self) -> Type[nn.Module]:
         """
@@ -37,11 +39,11 @@ class QEFFLlavaEncoderWrapper(nn.Module):
             This method should return the *class object* (not an instance).
             Downstream code can use this to find/build subfunctions for repeated blocks.
         """
-        return {self.model.vision_tower.vision_model.encoder.layers[0].__class__}
+        return {self.model.model.vision_tower.vision_model.encoder.layers[0].__class__}
 
     def forward(self, pixel_values):
         # Image features
-        image_outputs = self.model.vision_tower(pixel_values, output_hidden_states=True)
+        image_outputs = self.model.model.vision_tower(pixel_values, output_hidden_states=True)
         selected_image_feature = image_outputs.hidden_states[self.model.config.vision_feature_layer]
         vision_feature_select_strategy = self.model.config.vision_feature_select_strategy
         if vision_feature_select_strategy == "default":
@@ -50,7 +52,7 @@ class QEFFLlavaEncoderWrapper(nn.Module):
             selected_image_feature = selected_image_feature
         else:
             raise ValueError(f"Unexpected select feature strategy: {self.model.config.vision_feature_select_strategy}")
-        vision_embeds = self.model.multi_modal_projector(selected_image_feature)
+        vision_embeds = self.model.model.multi_modal_projector(selected_image_feature)
 
         return vision_embeds
 
@@ -60,7 +62,7 @@ class QEFFLlavaDecoderWrapper(nn.Module):
         super().__init__()
         self.model = model
         self.config = self.model.config
-        self.language_model = self.model.language_model
+        self.language_model = self.model.model.language_model
         self.lm_head = self.model.lm_head
 
     def get_submodules_for_export(self) -> Type[nn.Module]:
@@ -91,7 +93,7 @@ class QEFFLlavaDecoderWrapper(nn.Module):
         vision_embeds_expanded = vision_embeds[indices0, indices1]
         vision_embeds_expanded = torch.where(mask.unsqueeze(-1), vision_embeds_expanded, inputs_embeds)
         inputs_embeds = torch.where(input_ids.shape[1] == torch.tensor(1), inputs_embeds, vision_embeds_expanded)
-        outputs = self.language_model(
+        outputs = self.model.model.language_model(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             past_key_values=past_key_values,
@@ -126,7 +128,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
     ):
         inputs_embeds = self.get_input_embeddings()(input_ids)
         # Image features
-        image_outputs = self.vision_tower(pixel_values, output_hidden_states=True)
+        image_outputs = self.model.vision_tower(pixel_values, output_hidden_states=True)
         selected_image_feature = image_outputs.hidden_states[self.config.vision_feature_layer]
         vision_feature_select_strategy = self.config.vision_feature_select_strategy
         if vision_feature_select_strategy == "default":
@@ -135,7 +137,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
             selected_image_feature = selected_image_feature
         else:
             raise ValueError(f"Unexpected select feature strategy: {self.config.vision_feature_select_strategy}")
-        vision_embeds = self.multi_modal_projector(selected_image_feature)
+        vision_embeds = self.model.multi_modal_projector(selected_image_feature)
         vision_embeds = vision_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
         mask = input_ids == self.config.image_token_index
         indices1 = mask.to(torch.int64).cumsum(1) - 1
@@ -145,7 +147,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
         image_embeds = torch.where(mask.unsqueeze(-1), vision_embeds_expanded, inputs_embeds)
         # *where to skip image encoder for decode*
         inputs_embeds = torch.where(input_ids.shape[1] == torch.tensor(1), inputs_embeds, image_embeds)
-        outputs = self.language_model(
+        outputs = self.model.language_model(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             past_key_values=past_key_values,
@@ -168,6 +170,10 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
         continuous_batching: bool = False,
         **kwargs,
     ):
+        prefill_seq_len = kwargs.get("prefill_seq_len")
+        if prefill_seq_len is None:
+            prefill_seq_len = SEQ_LEN
+        prefill_seq_len = int(prefill_seq_len)
         num_layers = self.config.text_config.num_hidden_layers
         num_key_value_heads = self.config.text_config.num_key_value_heads
         head_dim = self.config.text_config.hidden_size // self.config.text_config.num_attention_heads
@@ -182,11 +188,11 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
             "pixel_values": torch.zeros((BS, NUM_CHANNEL, img_size, img_size), dtype=self.config.torch_dtype),
         }
         lang_inputs = {
-            "input_ids": torch.ones((BS, SEQ_LEN), dtype=torch.int64),
+            "input_ids": torch.ones((BS, prefill_seq_len), dtype=torch.int64),
             "vision_embeds": torch.ones(
-                (BS, vision_size, self.language_model.config.hidden_size), dtype=self.config.torch_dtype
+                (BS, vision_size, self.model.language_model.config.hidden_size), dtype=self.config.torch_dtype
             ),
-            "attention_mask": torch.ones((BS, SEQ_LEN), dtype=torch.int64),
+            "attention_mask": torch.ones((BS, prefill_seq_len), dtype=torch.int64),
             "image_idx": torch.zeros((1, 1), dtype=torch.int64),
         }
         lang_inputs["position_ids"] = lang_inputs.pop("attention_mask").cumsum(1)
@@ -213,7 +219,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
         lang_inputs["position_ids"] = torch.full(lang_inputs["position_ids"].shape, CTX_LEN - 1)
 
         if comp_ctx_lengths is not None:
-            lang_inputs["comp_ctx_lengths"] = torch.randint(0, 100, (40,), dtype=torch.int8)
+            lang_inputs["comp_ctx_lengths"] = torch.randint(0, 100, (40,), dtype=torch.int64)
 
         if continuous_batching:
             lang_inputs["batch_index"] = torch.arange(BS).view(BS, 1)
@@ -239,9 +245,12 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
         continuous_batching: bool = False,
         kv_cache_batch_size: Optional[int] = None,
         full_batch_size: Optional[int] = None,
+        vision_batch_size: Optional[int] = None,
         **compiler_options,
     ):
         max_num_images = compiler_options.pop("max_num_images", 1)
+        # Preserve the legacy shape when callers do not request a separate vision batch.
+        vision_batch_size = batch_size if vision_batch_size is None else vision_batch_size
         prefill_seq_len = prefill_seq_len if prefill_seq_len else SEQ_LEN
         ctx_len = ctx_len if ctx_len else CTX_LEN
         if img_size is None and hasattr(self.config.vision_config, "image_size"):
@@ -251,10 +260,16 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
             logger.warning("Setting img_size to be 336, as it was neither passed nor found in vision_config")
         if img_size != 336 and kv_offload:
             raise NotImplementedError("Image Size other than 336 is not supported for Llava models yet.")
-        vision_size = (img_size // self.config.vision_config.patch_size) ** 2
+        user_vision_size = compiler_options.pop("vision_size", None)
+        if user_vision_size:
+            if user_vision_size >= ctx_len:
+                raise ValueError("vision_size must be less than ctx_len")
+            vision_size = user_vision_size
+        else:
+            vision_size = (img_size // self.config.vision_config.patch_size) ** 2
         vision = [
             {
-                "batch_size": batch_size,
+                "vision_batch_size": vision_batch_size,
                 "max_num_images": max_num_images,
                 "img_size": img_size,
             }
@@ -272,7 +287,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
                     "max_num_images": max_num_images,
                     "img_size": img_size,
                     "vision_size": vision_size,
-                    "vision_batch_size": batch_size,
+                    "vision_batch_size": vision_batch_size,
                 }
                 if continuous_batching:
                     lang_prefill["full_batch_size"] = kv_cache_batch_size
@@ -291,7 +306,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
                     "max_num_images": max_num_images,
                     "img_size": img_size,
                     "vision_size": vision_size,
-                    "vision_batch_size": batch_size,
+                    "vision_batch_size": vision_batch_size,
                 }
                 if continuous_batching:
                     lang_decode["full_batch_size"] = kv_cache_batch_size
@@ -306,7 +321,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
                 "max_num_images": max_num_images,
                 "img_size": img_size,
                 "vision_size": vision_size,
-                "vision_batch_size": batch_size,
+                "vision_batch_size": vision_batch_size,
             }
             if continuous_batching:
                 lang_prefill["full_batch_size"] = kv_cache_batch_size
@@ -322,7 +337,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
                 "max_num_images": max_num_images,
                 "img_size": img_size,
                 "vision_size": vision_size,
-                "vision_batch_size": batch_size,
+                "vision_batch_size": vision_batch_size,
             }
             if continuous_batching:
                 lang_decode["full_batch_size"] = kv_cache_batch_size
@@ -349,7 +364,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
         num_layers = self.config.text_config.num_hidden_layers
 
         vision_dynamic_axes = {
-            "pixel_values": {0: "batch_size", 2: "img_size", 3: "img_size"},
+            "pixel_values": {0: "vision_batch_size", 2: "img_size", 3: "img_size"},
         }
         lang_dynamic_axes = {
             "input_ids": {0: "batch_size", 1: "seq_len"},
@@ -382,7 +397,7 @@ class QEffLlavaForConditionalGeneration(LlavaForConditionalGeneration):
     def get_output_names(self, kv_offload: bool = False):
         vision_output_names = ["vision_embeds"]
         lang_output_names = ["logits"]
-        for i in range(self.language_model.config.num_hidden_layers):
+        for i in range(self.model.language_model.config.num_hidden_layers):
             for kv in ["key", "value"]:
                 lang_output_names.append(f"past_{kv}.{i}_RetainedState")
 

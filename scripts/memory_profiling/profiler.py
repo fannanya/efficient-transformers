@@ -21,7 +21,9 @@ from typing import Dict, List, Optional, Tuple
 
 import psutil
 
-from QEfficient.utils.logging_utils import logger
+from QEfficient.utils.logging_utils import QEFFLogger
+
+logger = QEFFLogger.get_logger("INFRA")
 
 
 @dataclass
@@ -715,7 +717,7 @@ QEfficient Operations Timeline:"""
         output_file = filename or self.config.output_file
 
         # Import visualization module
-        from visualizer import QEffMemoryVisualizer
+        from .visualizer import QEffMemoryVisualizer
 
         visualizer = QEffMemoryVisualizer(self)
         visualizer.generate_professional_graph(output_file)

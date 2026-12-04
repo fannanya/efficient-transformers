@@ -4,6 +4,15 @@ Examples for running models on Qualcomm Cloud AI 100.
 
 For detailed documentation, see https://quic.github.io/efficient-transformers/
 
+
+## Layerwise Requirements
+
+For running layerwise pipelines, the following dependency is required:
+
+- Install `onnx-ir` (specific version):
+```bash
+pip install onnx_ir==0.2.1
+```
 ## Quick Navigation
 
 ### Text Generation
@@ -12,11 +21,22 @@ Language model inference.
 | Example | Description | Script |
 |---------|-------------|--------|
 | Basic Inference | Simple text generation | [text_generation/basic_inference.py](text_generation/basic_inference.py) |
+| FP8 ONNX Export | Export and verify retained FP8 weights | [text_generation/fp8_onnx_export.py](text_generation/fp8_onnx_export.py) |
 | GGUF Models | GGUF format support | [text_generation/gguf_models.py](text_generation/gguf_models.py) |
 | MoE Models | Mixture of Experts | [text_generation/moe_inference.py](text_generation/moe_inference.py) |
 | Continuous Batching | Dynamic batching | [text_generation/continuous_batching.py](text_generation/continuous_batching.py) |
 
 [See all text generation examples →](text_generation/)
+
+### Dynamo
+`torch.export` based export examples.
+
+| Example | Description | Script |
+|---------|-------------|--------|
+| CausalLM Dynamo | Dynamo export with optional weight-free mode | [dynamo/causal_lm/basic_dynamo_inference.py](dynamo/causal_lm/basic_dynamo_inference.py) |
+
+[See all dynamo examples →](dynamo/)
+
 
 ### Image-Text-to-Text
 Vision-language models.
@@ -33,8 +53,18 @@ Sentence and document embeddings.
 | Example | Model | Script |
 |---------|-------|--------|
 | Text Embeddings | all-MiniLM-L6-v2 | [embeddings/text_embeddings.py](embeddings/text_embeddings.py) |
+| Qwen3-VL Embedding | Qwen/Qwen3-VL-Embedding-8B | [embeddings/qwen3vl/qwen3_vl_embedding.py](embeddings/qwen3vl/qwen3_vl_embedding.py) |
 
 [See all embedding examples →](embeddings/)
+
+### Reranker
+Multimodal reranker scoring examples.
+
+| Example | Model | Script |
+|---------|-------|--------|
+| Qwen3-VL Reranker | Qwen/Qwen3-VL-Reranker-{2B,8B} | [reranker/qwen3vl/qwen3_vl_reranker.py](reranker/qwen3vl/qwen3_vl_reranker.py) |
+
+[See all reranker examples →](reranker/)
 
 ### Audio
 Speech processing models.
@@ -79,6 +109,7 @@ Distributed inference across multiple devices.
 |---------|-------------|--------|
 | Basic Disaggregated Serving | Multi-device serving | [disagg_serving/gpt_oss_disagg_mode.py](disagg_serving/gpt_oss_disagg_mode.py) |
 | Chunking Disaggregated Serving | Multi-device serving | [disagg_serving/gpt_oss_disagg_mode_with_chunking.py](disagg_serving/gpt_oss_disagg_mode_with_chunking.py) |
+| Qwen3-VL MDP Compile | MDP compile-only validation for Qwen3-VL | [disagg_serving/qwen3_vl_mdp_compile.py](disagg_serving/qwen3_vl_mdp_compile.py) |
 
 ## Installation
 

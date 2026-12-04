@@ -7,12 +7,14 @@
 
 """PyTorch Mixtral model."""
 
+from functools import partial
 from typing import List, Optional, Tuple, Type, Union
 
 import torch
-import torch.nn.functional as F
 from torch import nn
+from torch.nn import functional as F
 from transformers.cache_utils import Cache
+from transformers.integrations.moe import _batched_linear
 from transformers.modeling_outputs import (
     MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
@@ -38,6 +40,16 @@ from QEfficient.blocking.attention_blocking import (
 )
 from QEfficient.transformers.cache_utils import QEffDynamicCache
 from QEfficient.transformers.modeling_attn_mask_utils import _create_causal_mask
+from QEfficient.transformers.moe import (
+    MoEFlavour,
+    MoEProfile,
+    MoEWeights,
+    QEffMoEBlockMixin,
+    build_canonical_expert_weights,
+    delete_module_attrs,
+    silu_glu_mlp,
+    stack_expert_linears,
+)
 from QEfficient.utils.constants import MIN_MASKED_ATTENTION_VALUE
 
 
@@ -52,7 +64,7 @@ class QEffMixtralRotaryEmbedding(MixtralRotaryEmbedding):
         super().__init__(config=config)
         # Build here to make `torch.jit.trace` work.
         self._set_cos_sin_cache(
-            seq_len=self.original_max_seq_len, device=self.inv_freq.device, dtype=torch.get_default_dtype()
+            seq_len=self.original_max_seq_len, device=self.inv_freq.device, dtype=config.torch_dtype
         )
 
     def _set_cos_sin_cache(self, seq_len, device, dtype):
@@ -99,13 +111,69 @@ def eager_attention_forward(
     attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
     if attention_mask is not None:
         attn_weights = torch.where(
-            attention_mask, torch.tensor(MIN_MASKED_ATTENTION_VALUE, dtype=module.config.torch_dtype), attn_weights
+            attention_mask,
+            torch.full_like(attn_weights, MIN_MASKED_ATTENTION_VALUE, dtype=attn_weights.dtype),
+            attn_weights,
         )
 
     attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
     attn_output = torch.matmul(attn_weights, value_states)
     attn_output = attn_output.transpose(1, 2).contiguous()
     return attn_output, attn_weights
+
+
+def _qeff_batched_mm_experts_forward(
+    self: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Like batched_mm_experts_forward but replaces masked_fill_ with torch.where
+    so ONNX Where node gets consistent f32 types on both value inputs."""
+    device = hidden_states.device
+    num_top_k = top_k_index.size(-1)
+    num_tokens = hidden_states.size(0)
+    hidden_dim = hidden_states.size(-1)
+
+    token_idx = torch.arange(num_tokens, device=device).unsqueeze(1).expand(-1, num_top_k).reshape(-1)
+    sample_weights = top_k_weights.reshape(-1)
+    expert_ids = top_k_index.reshape(-1)
+
+    invalid_mask = expert_ids >= self.num_experts
+    expert_ids = expert_ids.clamp(0, self.num_experts - 1)
+
+    selected_hidden_states = hidden_states[token_idx]
+
+    if self.has_gate:
+        selected_weights = self.gate_up_proj[expert_ids]
+        selected_biases = self.gate_up_proj_bias[expert_ids] if self.has_bias else None
+    else:
+        selected_weights = self.up_proj[expert_ids]
+        selected_biases = self.up_proj_bias[expert_ids] if self.has_bias else None
+
+    proj_out = _batched_linear(
+        selected_hidden_states, selected_weights, bias=selected_biases, is_transposed=self.is_transposed
+    )
+
+    if self.has_gate:
+        proj_out = self._apply_gate(proj_out)
+    else:
+        proj_out = self.act_fn(proj_out)
+
+    selected_weights = self.down_proj[expert_ids]
+    selected_biases = self.down_proj_bias[expert_ids] if self.has_bias else None
+
+    proj_out = _batched_linear(proj_out, selected_weights, bias=selected_biases, is_transposed=self.is_transposed)
+
+    weighted_out = proj_out * sample_weights.unsqueeze(-1)
+    # Use torch.where instead of masked_fill_ so the ONNX Where node sees
+    # consistent f32 types on both value branches (zeros_like inherits dtype).
+    weighted_out = torch.where(
+        invalid_mask.unsqueeze(-1), torch.zeros_like(weighted_out, dtype=weighted_out.dtype), weighted_out
+    )
+
+    final_hidden_states = weighted_out.view(num_tokens, num_top_k, hidden_dim).sum(dim=1)
+    return final_hidden_states.to(hidden_states.dtype)
 
 
 class QEffMixtralAttention(MixtralAttention):
@@ -116,6 +184,8 @@ class QEffMixtralAttention(MixtralAttention):
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor],
         position_ids: Optional[torch.LongTensor] = None,
+        block_table: Optional[torch.LongTensor] = None,
+        slot_id: Optional[torch.LongTensor] = None,
         past_key_values: Optional[Cache] = None,
         comp_ctx_lengths: Optional[torch.LongTensor] = None,
         batch_index: Optional[torch.LongTensor] = None,
@@ -157,10 +227,12 @@ class QEffMixtralAttention(MixtralAttention):
                 comp_ctx_length=comp_ctx_lengths,
                 batch_index=batch_index,
                 position_ids=position_ids,
+                block_table=block_table,
+                slot_id=slot_id,
                 past_seen_tokens=past_seen_tokens,
             )
         else:
-            key_states, value_states, _ = past_key_value_update(
+            key_states, value_states, attention_mask, _ = past_key_value_update(
                 module=self,
                 key=key_states,
                 value=value_states,
@@ -190,7 +262,7 @@ MIXTRAL_ATTENTION_CLASSES = {
 }
 
 
-class QEffMixtralSparseMoeBlock(MixtralSparseMoeBlock):
+class QEffMixtralSparseMoeBlock(QEffMoEBlockMixin, MixtralSparseMoeBlock):
     """
     This implementation is
     strictly equivalent to standard MoE with full capacity (no
@@ -202,49 +274,59 @@ class QEffMixtralSparseMoeBlock(MixtralSparseMoeBlock):
     and memory on padding.
     """
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """ """
-        batch_size, sequence_length, hidden_dim = hidden_states.shape
-        hidden_states = hidden_states.view(-1, hidden_dim)
-        # router_logits: (batch * sequence_length, n_experts)
-        router_logits = self.gate(hidden_states)
-        routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float)
-        routing_weights, selected_experts = torch.topk(routing_weights, self.top_k, dim=-1)
-        routing_weights /= torch.einsum("bi->b", routing_weights)[:, None]
-        # we cast back to the input dtype
-        routing_weights = routing_weights.to(hidden_states.dtype)
+    _moe_return_router_logits = True
+    supported_moe_flavours = (MoEFlavour.SIMPLE_LOOP, MoEFlavour.DECODE_BMM)
 
-        final_hidden_states = torch.zeros(
-            (batch_size * sequence_length, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device
-        )
+    def __qeff_init__(self):
+        super().__qeff_init__()
+        if hasattr(self.experts, "act_fn"):
+            self.act_fn = self.experts.act_fn
+        else:
+            self.act_fn = getattr(self.experts[0], "act_fn", F.silu)
 
-        # One hot encode the selected experts to create an expert mask
-        # this will be used to easily index which expert is going to be sollicitated
-        # selected_experts: [B, K]
-        B, K = selected_experts.shape
-        E = int(self.num_experts)
-        flat = selected_experts.reshape(-1)
-        mask = torch.zeros((B * K, E), dtype=torch.int64)
-        mask[torch.arange(B * K), flat] = 1
-        mask_bke = mask.view(B, K, E)
-        expert_mask = mask_bke.permute(2, 1, 0)
-
-        # Loop over all available experts in the model and perform the computation on each expert
-        for expert_idx in range(self.num_experts):
-            expert_layer = self.experts[expert_idx]
-            expert_mask_tr = expert_mask[expert_idx].transpose(0, 1)
-            scale = torch.einsum("be,be->b", routing_weights, expert_mask_tr.to(self.gate.weight.dtype))[:, None]
-            current_hidden_states = expert_layer(hidden_states) * scale
-            current_hidden_states = torch.where(
-                torch.einsum("be,be->b", routing_weights, expert_mask_tr.to(routing_weights.dtype)).to(torch.bool)[
-                    :, None
-                ],
-                current_hidden_states,
-                torch.tensor(0.0),
+    def transform_weights(self) -> MoEWeights:
+        if getattr(self, "weights_transformed", False):
+            return self.moe_weights
+        if hasattr(self.experts, "gate_up_proj"):
+            self.moe_weights = build_canonical_expert_weights(
+                gate_up=self.experts.gate_up_proj,
+                down=self.experts.down_proj,
+                fused=True,
+                fused_split_dim=1,
+                transpose_gate_up=True,
+                transpose_down=True,
+                clone=True,
             )
-            final_hidden_states = final_hidden_states + current_hidden_states
-        final_hidden_states = final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
-        return final_hidden_states, router_logits
+            self.act_fn = getattr(self.experts, "act_fn", F.silu)
+            delete_module_attrs(self.experts, "gate_up_proj", "down_proj")
+        else:
+            self.moe_weights = MoEWeights(
+                gate=stack_expert_linears(self.experts, lambda expert: expert.w1.weight),
+                up=stack_expert_linears(self.experts, lambda expert: expert.w3.weight),
+                down=stack_expert_linears(self.experts, lambda expert: expert.w2.weight),
+            )
+            self.act_fn = getattr(self.experts[0], "act_fn", F.silu)
+            for expert in self.experts:
+                delete_module_attrs(expert, "w1", "w2", "w3")
+        self.weights_transformed = True
+        return self.moe_weights
+
+    @property
+    def moe_profile(self) -> MoEProfile:
+        return MoEProfile(expert_mlp=partial(silu_glu_mlp, act_fn=getattr(self, "act_fn", F.silu)))
+
+    def route(self, x: torch.Tensor):
+        gate_dtype = getattr(getattr(self.gate, "weight", None), "dtype", x.dtype)
+        gate_out = self.gate(x.to(gate_dtype))
+        if isinstance(gate_out, tuple) and len(gate_out) >= 3:
+            router_logits, routing_weights, selected_experts = gate_out[0], gate_out[1], gate_out[2]
+        else:
+            router_logits = gate_out[0] if isinstance(gate_out, tuple) else gate_out
+            routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float)
+            routing_weights, selected_experts = torch.topk(routing_weights, self.top_k, dim=-1)
+            routing_weights = routing_weights / routing_weights.sum(dim=-1, keepdim=True)
+            routing_weights = routing_weights.to(x.dtype)
+        return (selected_experts, routing_weights), router_logits
 
 
 class QeffMixtralDecoderLayer(MixtralDecoderLayer):
@@ -259,6 +341,8 @@ class QeffMixtralDecoderLayer(MixtralDecoderLayer):
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
+        block_table: Optional[torch.LongTensor] = None,
+        slot_id: Optional[torch.LongTensor] = None,
         past_key_value: Optional[Tuple[torch.Tensor]] = None,
         comp_ctx_lengths: Optional[torch.LongTensor] = None,
         batch_index: Optional[torch.LongTensor] = None,
@@ -299,6 +383,8 @@ class QeffMixtralDecoderLayer(MixtralDecoderLayer):
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             position_ids=position_ids,
+            block_table=block_table,
+            slot_id=slot_id,
             past_key_values=past_key_value,
             comp_ctx_lengths=comp_ctx_lengths,
             batch_index=batch_index,
@@ -313,7 +399,14 @@ class QeffMixtralDecoderLayer(MixtralDecoderLayer):
         # Fully Connected
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states, router_logits = self.block_sparse_moe(hidden_states)
+        moe_block = getattr(self, "block_sparse_moe", None)
+        if moe_block is None:
+            moe_block = getattr(self, "mlp", None)
+        moe_out = moe_block(hidden_states)
+        if isinstance(moe_out, tuple):
+            hidden_states, _ = moe_out
+        else:
+            hidden_states, _ = moe_out, None
         hidden_states = residual + hidden_states
 
         return hidden_states
@@ -339,6 +432,8 @@ class QEffMixtralModel(MixtralModel):
         input_ids: torch.LongTensor = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
+        block_table: Optional[torch.LongTensor] = None,
+        slot_id: Optional[torch.LongTensor] = None,
         past_key_values: Optional[List[torch.FloatTensor]] = None,
         comp_ctx_lengths: Optional[torch.LongTensor] = None,
         batch_index: Optional[torch.LongTensor] = None,
@@ -388,8 +483,8 @@ class QEffMixtralModel(MixtralModel):
 
         # create position embeddings to be shared across the decoder layers
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        sin = self.sin_cached[position_ids].unsqueeze(1)
-        cos = self.cos_cached[position_ids].unsqueeze(1)
+        sin = self.sin_cached[position_ids].unsqueeze(1).to(device=hidden_states.device)
+        cos = self.cos_cached[position_ids].unsqueeze(1).to(device=hidden_states.device)
 
         # decoder layers
         all_hidden_states = () if output_hidden_states else None
@@ -452,6 +547,8 @@ class QEffMixtralForCausalLM(MixtralForCausalLM):
         input_ids: torch.LongTensor = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
+        block_table: Optional[torch.LongTensor] = None,
+        slot_id: Optional[torch.LongTensor] = None,
         past_key_values: Optional[List[torch.FloatTensor]] = None,
         comp_ctx_lengths: Optional[torch.LongTensor] = None,
         batch_index: Optional[torch.LongTensor] = None,
@@ -476,6 +573,8 @@ class QEffMixtralForCausalLM(MixtralForCausalLM):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
+            block_table=block_table,
+            slot_id=slot_id,
             past_key_values=past_key_values,
             comp_ctx_lengths=comp_ctx_lengths,
             batch_index=batch_index,
@@ -490,8 +589,11 @@ class QEffMixtralForCausalLM(MixtralForCausalLM):
 
         # Cast to int32 to avoid ONNXRT issue
         logit_idx = position_ids.to(torch.int32).argmax(1, keepdim=True)
-        hidden_states = outputs.last_hidden_state[torch.arange(position_ids.shape[0]).view(-1, 1), logit_idx]
-        logits = self.lm_head(hidden_states).float()
+        hidden_states = outputs.last_hidden_state[
+            torch.arange(position_ids.shape[0], device=position_ids.device).view(-1, 1), logit_idx
+        ]
+        lm_head_dtype = self.lm_head.weight.dtype
+        logits = self.lm_head(hidden_states.to(lm_head_dtype)).float()
 
         aux_loss = None
         if output_router_logits:

@@ -11,18 +11,19 @@ Tests verify:
   - QEffSlidingWindowCache: creation, update (sliding + non-sliding), modular scatter,
     output shape, multi-layer independence, to_legacy_cache round-trip, get_seq_length
   - QEffDynamicLayer.update3D / QEffDynamicCache.update3D: 3D KV shape (GPTBigCode)
-  - QEffHybridCacheForGPTOSS: full_cache_update_chunked, sliding_window_update_chunked
+  - QEffGPTOSSHybridCache: full_cache_update_chunked, sliding_window_update_chunked
 
 All tests run on CPU only.
 """
 
 import pytest
 import torch
+from transformers import GptOssConfig
 
 from QEfficient.transformers.cache_utils import (
     QEffDynamicCache,
     QEffDynamicLayer,
-    QEffHybridCacheForGPTOSS,
+    QEffGPTOSSHybridCache,
     QEffSlidingWindowCache,
 )
 
@@ -36,6 +37,23 @@ class _FakeConfig:
 
     sliding_window_pattern = 2  # every 2nd layer is sliding
     sliding_window = 4
+
+
+def _gptoss_cfg(num_layers=2, sliding_window=4):
+    """Minimal GptOssConfig: layer 0 sliding_attention, layer 1 full_attention."""
+    layer_types = ["sliding_attention" if i % 2 == 0 else "full_attention" for i in range(num_layers)]
+    return GptOssConfig(
+        num_hidden_layers=num_layers,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        hidden_size=64,
+        intermediate_size=128,
+        vocab_size=500,
+        max_position_embeddings=64,
+        head_dim=32,
+        sliding_window=sliding_window,
+        layer_types=layer_types,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -68,6 +86,105 @@ def pos_ids(batch=1, seq=8, start=0):
 @pytest.mark.cache
 class TestQEffSlidingWindowCache:
     """QEffSlidingWindowCache must correctly implement sliding-window KV caching."""
+
+    @pytest.mark.parametrize("layer_types", [None, []])
+    def test_write_only_rejects_unknown_attention_mode(self, layer_types):
+        cfg = _FakeConfig()
+        cfg.layer_types = layer_types
+        cache = QEffSlidingWindowCache(cfg, batch_size=1, max_cache_len=16, sliding_window_len=4)
+        cache.key_cache = [torch.zeros(1, 2, 4, 16)]
+        cache.value_cache = [torch.zeros(1, 2, 4, 16)]
+        cache.seen_tokens = 7
+        keys, values = make_kv_4d(seq=1)
+        with pytest.raises(ValueError, match="requires is_sliding or config.layer_types"):
+            cache.write_only(keys, values, layer_idx=0, cache_kwargs={"position_ids": pos_ids(seq=1, start=5)})
+        assert torch.count_nonzero(cache.key_cache[0]) == 0
+        assert torch.count_nonzero(cache.value_cache[0]) == 0
+        assert cache.seen_tokens == 7
+
+    def test_write_only_initial_append_preserves_legacy_compatibility(self):
+        cache = QEffSlidingWindowCache(_FakeConfig(), batch_size=1, max_cache_len=16, sliding_window_len=4)
+        keys, values = make_kv_4d(seq=4)
+        cache.write_only(keys, values, layer_idx=0)
+        torch.testing.assert_close(cache.key_cache[0], keys)
+        torch.testing.assert_close(cache.value_cache[0], values)
+        assert cache.seen_tokens == 0
+
+    @pytest.mark.parametrize(
+        "attention_type,explicit_mode",
+        [
+            (None, False),
+            (None, True),
+            ("sliding_attention", None),
+            ("sliding_attention", False),
+            ("sliding_attention", True),
+            ("full_attention", None),
+            ("full_attention", False),
+            ("full_attention", True),
+        ],
+    )
+    @pytest.mark.parametrize("continuous_batching", [False, True])
+    def test_write_only_resolves_attention_mode(self, attention_type, explicit_mode, continuous_batching):
+        cfg = _FakeConfig()
+        if attention_type is not None:
+            cfg.layer_types = [attention_type]
+        is_sliding = explicit_mode if explicit_mode is not None else attention_type == "sliding_attention"
+        cache_len = 4 if is_sliding else 16
+        cache = QEffSlidingWindowCache(cfg, batch_size=2, max_cache_len=16, sliding_window_len=4)
+        cache.key_cache = [torch.zeros(2, 2, cache_len, 16)]
+        cache.value_cache = [torch.zeros(2, 2, cache_len, 16)]
+        cache.seen_tokens = 7
+        batch_size = 1 if continuous_batching else 2
+        keys, values = make_kv_4d(batch=batch_size, seq=1)
+        kwargs = {"position_ids": pos_ids(batch=batch_size, seq=1, start=5)}
+        if explicit_mode is not None:
+            kwargs["is_sliding"] = explicit_mode
+        if continuous_batching:
+            kwargs["batch_index"] = torch.tensor([[1]])
+        cache.write_only(keys, values, layer_idx=0, cache_kwargs=kwargs)
+        expected_keys = torch.zeros_like(cache.key_cache[0])
+        expected_values = torch.zeros_like(cache.value_cache[0])
+        position = 1 if is_sliding else 5
+        if continuous_batching:
+            expected_keys[1, :, position] = keys[0, :, 0]
+            expected_values[1, :, position] = values[0, :, 0]
+        else:
+            expected_keys[:, :, position] = keys[:, :, 0]
+            expected_values[:, :, position] = values[:, :, 0]
+        torch.testing.assert_close(cache.key_cache[0], expected_keys)
+        torch.testing.assert_close(cache.value_cache[0], expected_values)
+        assert cache.seen_tokens == 7
+
+    @pytest.mark.parametrize("attention_type", ["sliding_attention", "full_attention"])
+    @pytest.mark.parametrize("write_last_position", [False, True])
+    def test_write_only_ignores_negative_positions_without_continuous_batching(
+        self, attention_type, write_last_position
+    ):
+        cfg = _FakeConfig()
+        cfg.layer_types = [attention_type]
+        cache_len = 4 if attention_type == "sliding_attention" else 16
+        cache = QEffSlidingWindowCache(cfg, batch_size=1, max_cache_len=16, sliding_window_len=4)
+        cache.key_cache = [torch.randn(1, 2, cache_len, 16)]
+        cache.value_cache = [torch.randn(1, 2, cache_len, 16)]
+        original_keys = cache.key_cache[0].clone()
+        original_values = cache.value_cache[0].clone()
+        keys, values = make_kv_4d(batch=1, seq=2)
+        position_id = cache_len - 1 if write_last_position else 5
+
+        cache.write_only(
+            keys,
+            values,
+            layer_idx=0,
+            cache_kwargs={"position_ids": torch.tensor([[position_id, -1]])},
+        )
+
+        expected_position = position_id % cache_len if attention_type == "sliding_attention" else position_id
+        expected_keys = original_keys.clone()
+        expected_values = original_values.clone()
+        expected_keys[:, :, expected_position] = keys[:, :, 0]
+        expected_values[:, :, expected_position] = values[:, :, 0]
+        torch.testing.assert_close(cache.key_cache[0], expected_keys)
+        torch.testing.assert_close(cache.value_cache[0], expected_values)
 
     def test_creation_succeeds(self):
         """Cache must be created without errors."""
@@ -354,36 +471,36 @@ class TestQEffDynamicCache3D:
 
 
 # ---------------------------------------------------------------------------
-# Tests: QEffHybridCacheForGPTOSS chunked methods
+# Tests: QEffGPTOSSHybridCache chunked methods
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.cache
-class TestQEffHybridCacheForGPTOSSChunked:
-    """QEffHybridCacheForGPTOSS chunked prefill methods must be numerically correct."""
+class TestQEffGPTOSSHybridCacheChunked:
+    """QEffGPTOSSHybridCache chunked prefill methods must be numerically correct."""
 
     def _make_cache_with_layer(self, batch=1, heads=2, ctx_len=16, head_dim=8, sliding_window_len=4):
-        """Create a cache with one pre-initialized layer."""
-        cfg = _FakeConfig()
-        cache = QEffHybridCacheForGPTOSS(
-            cfg, batch_size=batch, max_cache_len=ctx_len, sliding_window_len=sliding_window_len
-        )
-        # Initialize layer 0 (full cache)
+        """Create a cache with one pre-initialized full-attention layer (layer 1)."""
+        cfg = _gptoss_cfg(sliding_window=sliding_window_len)
+        cache = QEffGPTOSSHybridCache(config=cfg)
         k = torch.zeros(batch, heads, ctx_len, head_dim)
         v = torch.zeros(batch, heads, ctx_len, head_dim)
-        cache.key_cache.append(k)
-        cache.value_cache.append(v)
+        cache.append_new_layers(1)
+        cache.layers[1].keys = k
+        cache.layers[1].values = v
+        cache.layers[1]._mark_initialized(k)
         return cache
 
     def _make_sliding_cache_with_layer(self, batch=1, heads=2, sliding_window_len=4, head_dim=8):
-        """Create a cache with one pre-initialized sliding window layer."""
-        cfg = _FakeConfig()
-        cache = QEffHybridCacheForGPTOSS(cfg, batch_size=batch, max_cache_len=16, sliding_window_len=sliding_window_len)
-        # Initialize layer 0 (sliding window)
+        """Create a cache with one pre-initialized sliding window layer (layer 0)."""
+        cfg = _gptoss_cfg(sliding_window=sliding_window_len)
+        cache = QEffGPTOSSHybridCache(config=cfg)
         k = torch.zeros(batch, heads, sliding_window_len, head_dim)
         v = torch.zeros(batch, heads, sliding_window_len, head_dim)
-        cache.key_cache.append(k)
-        cache.value_cache.append(v)
+        cache.append_new_layers(0)
+        cache.layers[0].keys = k
+        cache.layers[0].values = v
+        cache.layers[0]._mark_initialized(k)
         return cache
 
     def test_full_cache_update_chunked_returns_finite(self):
@@ -393,7 +510,7 @@ class TestQEffHybridCacheForGPTOSSChunked:
         k = torch.randn(batch, heads, seq_len, head_dim)
         v = torch.randn(batch, heads, seq_len, head_dim)
         k_out, v_out = cache.full_cache_update_chunked(
-            k, v, layer_idx=0, cache_kwargs={"position_ids": pos_ids(seq=seq_len), "batch_index": None}
+            k, v, layer_idx=1, cache_kwargs={"position_ids": pos_ids(seq=seq_len), "batch_index": None}
         )
         assert torch.isfinite(k_out).all()
         assert torch.isfinite(v_out).all()
@@ -407,7 +524,7 @@ class TestQEffHybridCacheForGPTOSSChunked:
         k = torch.ones(batch, heads, 4, head_dim) * 5.0
         v = torch.ones(batch, heads, 4, head_dim) * 5.0
         k_out, v_out = cache.full_cache_update_chunked(
-            k, v, layer_idx=0, cache_kwargs={"position_ids": pos_ids(seq=4), "batch_index": None}
+            k, v, layer_idx=1, cache_kwargs={"position_ids": pos_ids(seq=4), "batch_index": None}
         )
         # Positions 0-3 should have value 5.0
         assert k_out[0, 0, 0, 0].item() == pytest.approx(5.0, abs=1e-5)
@@ -421,7 +538,7 @@ class TestQEffHybridCacheForGPTOSSChunked:
         k = torch.randn(batch, heads, seq_len, head_dim)
         v = torch.randn(batch, heads, seq_len, head_dim)
         k_out, v_out = cache.full_cache_update_chunked(
-            k, v, layer_idx=0, cache_kwargs={"position_ids": pos_ids(seq=seq_len), "batch_index": None}
+            k, v, layer_idx=1, cache_kwargs={"position_ids": pos_ids(seq=seq_len), "batch_index": None}
         )
         assert k_out.shape[2] == ctx_len
 

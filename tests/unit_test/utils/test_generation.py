@@ -10,7 +10,7 @@ CPU-only tests for QEfficient.generation module.
 Tests verify:
   - Module importability and dataclass construction
   - Pure utility functions (calculate_latency, fix_prompts, etc.)
-  - File I/O (write_io_files, get_compilation_dims, read_prompts_txt_file)
+  - File I/O (get_compilation_dims, read_prompts_txt_file)
   - VisionHandler initialization and config-based methods
   - QEffTextGenerationBase: prefill, decode, chunking, continuous batching,
     prepare_decode_inputs, initialize_decode_inputs, update_decode_input,
@@ -22,12 +22,14 @@ is required.
 
 import json
 from collections import deque
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 from transformers import AutoTokenizer
 
+from QEfficient.generation.cloud_infer import is_retained_state_name
 from QEfficient.generation.text_generation_inference import (
     CloudAI100ExecInfo,
     CloudAI100ExecInfoNew,
@@ -38,8 +40,8 @@ from QEfficient.generation.text_generation_inference import (
     get_compilation_dims,
     get_input_prompts,
     read_prompts_txt_file,
-    write_io_files,
 )
+from QEfficient.utils import constants
 
 # ---------------------------------------------------------------------------
 # Shared mock helpers
@@ -59,6 +61,7 @@ def _make_mock_session(
     full_batch_size=None,
     include_sampler=False,
     force_seq_len=None,
+    position_ids_shape=None,
 ):
     """
     Build a MagicMock that mimics QAICInferenceSession well enough for
@@ -79,7 +82,7 @@ def _make_mock_session(
     # Build bindings list
     bindings = [
         _binding("input_ids", [batch_size, prefill_seq_len], "input"),
-        _binding("position_ids", [batch_size, prefill_seq_len], "input"),
+        _binding("position_ids", position_ids_shape or [batch_size, prefill_seq_len], "input"),
         _binding("logits", [batch_size, prefill_seq_len, vocab_size], "output"),
     ]
     if full_batch_size is not None:
@@ -88,9 +91,11 @@ def _make_mock_session(
     session.bindings = bindings
     session.binding_index_map = {b.name: i for i, b in enumerate(bindings)}
     session.allowed_shapes = []  # use bindings dims directly
+    session.aic_to_np_dtype_mapping = {1: np.dtype(np.float32), 10: np.dtype(np.float16)}
     session.input_names = [b.name for b in bindings if b.dir == "input"]
     session.output_names = [b.name for b in bindings if b.dir == "output"]
     session.is_active = True
+    session.binding_is_bfloat16.return_value = False
 
     # run() returns logits with argmax-able values
     def _run(inputs):
@@ -124,6 +129,7 @@ def _make_base_instance(
     batch_size=BATCH_SIZE,
     ctx_len=CTX_LEN,
     full_batch_size=None,
+    position_ids_shape=None,
 ):
     """
     Construct a QEffTextGenerationBase with a mocked session.
@@ -136,6 +142,7 @@ def _make_base_instance(
         batch_size=batch_size,
         ctx_len=ctx_len,
         full_batch_size=full_batch_size,
+        position_ids_shape=position_ids_shape,
     )
 
     with patch(
@@ -174,6 +181,12 @@ class TestGenerationModuleImportability:
 
         assert QEfficient.generation.text_generation_inference is not None
 
+    def test_retained_state_name_accepts_subfunction_prefix(self):
+        from QEfficient.generation.cloud_infer import is_retained_state_name
+
+        assert is_retained_state_name("repeated_subgraph0/past_key.0_InternalRetainedState")
+        assert is_retained_state_name("custom_cache_RetainedState")
+
     def test_vlm_generation_importable(self):
         import QEfficient.generation.vlm_generation
 
@@ -198,6 +211,14 @@ class TestGenerationModuleImportability:
         from QEfficient.generation.vlm_generation import VisionLanguageGeneration
 
         assert VisionLanguageGeneration is not None
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["indexer_key.0", "indexer_key.0_RetainedState", "index_key.0", "index_key.0_RetainedState"],
+)
+def test_indexer_cache_is_retained_state(name):
+    assert is_retained_state_name(name)
 
 
 # ---------------------------------------------------------------------------
@@ -389,45 +410,6 @@ class TestReadPromptsTxtFile:
 
 
 # ---------------------------------------------------------------------------
-# Tests: write_io_files
-# ---------------------------------------------------------------------------
-
-
-class TestWriteIoFiles:
-    def test_creates_json_and_raw_files(self, tmp_path):
-        inputs = {"input_ids": np.array([[1, 2, 3]], dtype=np.int64)}
-        outputs = {"logits": np.array([[0.1, 0.2, 0.3]], dtype=np.float32)}
-        write_io_files(inputs, outputs, str(tmp_path), "sub", "io", reset=True)
-        assert (tmp_path / "io.json").exists()
-        assert (tmp_path / "sub" / "input_ids.raw").exists()
-        assert (tmp_path / "sub" / "logits.raw").exists()
-
-    def test_json_structure(self, tmp_path):
-        inputs = {"x": np.zeros((1, 4), dtype=np.float32)}
-        outputs = {"y": np.zeros((1, 4), dtype=np.float32)}
-        write_io_files(inputs, outputs, str(tmp_path), "s", "io", reset=True)
-        data = json.loads((tmp_path / "io.json").read_text())
-        assert "IO-files" in data
-        assert len(data["IO-files"]) == 1
-
-    def test_reset_clears_previous(self, tmp_path):
-        inputs = {"x": np.zeros((1,), dtype=np.float32)}
-        outputs = {"y": np.zeros((1,), dtype=np.float32)}
-        write_io_files(inputs, outputs, str(tmp_path), "s1", "io", reset=True)
-        write_io_files(inputs, outputs, str(tmp_path), "s2", "io", reset=False)
-        data = json.loads((tmp_path / "io.json").read_text())
-        assert len(data["IO-files"]) == 2
-
-    def test_include_dims(self, tmp_path):
-        inputs = {"x": np.zeros((2, 4), dtype=np.float32)}
-        outputs = {"y": np.zeros((2, 4), dtype=np.float32)}
-        write_io_files(inputs, outputs, str(tmp_path), "s", "io", include_dims=True, reset=True)
-        data = json.loads((tmp_path / "io.json").read_text())
-        has_dims = any("dims" in e for e in data["IO-files"][0])
-        assert has_dims
-
-
-# ---------------------------------------------------------------------------
 # Tests: get_compilation_dims
 # ---------------------------------------------------------------------------
 
@@ -441,15 +423,23 @@ class TestGetCompilationDims:
 
     def test_basic(self, tmp_path):
         path = self._write_spec(tmp_path, {"specializations": [{"batch_size": "4", "ctx_len": "128"}]})
-        bs, cl, fbs = get_compilation_dims(path)
+        bs, cl, fbs, num_kv_blocks = get_compilation_dims(path)
         assert bs == 4 and cl == 128 and fbs is None
 
     def test_with_full_batch_size(self, tmp_path):
         path = self._write_spec(
             tmp_path, {"specializations": [{"batch_size": "4", "ctx_len": "128", "full_batch_size": "16"}]}
         )
-        bs, cl, fbs = get_compilation_dims(path)
+        bs, cl, fbs, num_kv_blocks = get_compilation_dims(path)
         assert fbs == 16
+
+    def test_with_pagedAttention(self, tmp_path):
+        path = self._write_spec(
+            tmp_path,
+            {"specializations": [{"batch_size": "4", "ctx_len": "128", "full_batch_size": "16", "num_kv_blocks": "8"}]},
+        )
+        bs, cl, fbs, num_kv_blocks = get_compilation_dims(path)
+        assert num_kv_blocks == 8
 
     def test_missing_file_raises(self, tmp_path):
         qpc_dir = tmp_path / "qpc"
@@ -459,8 +449,22 @@ class TestGetCompilationDims:
 
     def test_returns_ints(self, tmp_path):
         path = self._write_spec(tmp_path, {"specializations": [{"batch_size": "2", "ctx_len": "64"}]})
-        bs, cl, fbs = get_compilation_dims(path)
+        bs, cl, fbs, num_kv_blocks = get_compilation_dims(path)
         assert isinstance(bs, int) and isinstance(cl, int)
+
+    def test_strict_three_value_unpack_raises(self, tmp_path):
+        # get_compilation_dims always returns a 4-tuple. A caller written against
+        # the old 3-value contract must use extended unpacking (see test below);
+        # a strict 3-target unpack raises ValueError. Pinned here so a future
+        # change to the return arity doesn't silently break either calling style.
+        path = self._write_spec(tmp_path, {"specializations": [{"batch_size": "4", "ctx_len": "128"}]})
+        with pytest.raises(ValueError):
+            bs, cl, fbs = get_compilation_dims(path)
+
+    def test_legacy_caller_with_extended_unpack_still_works(self, tmp_path):
+        path = self._write_spec(tmp_path, {"specializations": [{"batch_size": "4", "ctx_len": "128"}]})
+        bs, cl, fbs, *_ = get_compilation_dims(path)
+        assert bs == 4 and cl == 128 and fbs is None
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +579,16 @@ class TestPrepareDecodeInputs:
         decode_inputs = obj.prepare_decode_inputs()
         assert decode_inputs["position_ids"].shape == (2, 1)
 
+    def test_qwen_style_position_ids_shape_includes_position_sections(self):
+        obj, _, _ = _make_base_instance(batch_size=2, position_ids_shape=[4, 2, PREFILL_LEN])
+        obj.initialize_decode_inputs(2, 2, 10)
+        obj.decode_pos_ids[:] = PREFILL_LEN
+        decode_inputs = obj.prepare_decode_inputs()
+        assert decode_inputs["input_ids"].shape == (2, PREFILL_LEN)
+        assert decode_inputs["position_ids"].shape == (4, 2, PREFILL_LEN)
+        assert np.all(decode_inputs["position_ids"][..., 0] == PREFILL_LEN)
+        assert np.all(decode_inputs["position_ids"][..., 1:] == -1)
+
     def test_no_batch_index_without_full_batch_size(self):
         obj, _, _ = _make_base_instance()
         obj.initialize_decode_inputs(1, 1, 10)
@@ -653,6 +667,31 @@ class TestRunPrefill:
         obj.run_prefill(prompt=["Hello world"], generation_len=None)
         assert mock_session.run.called
 
+    def test_run_prefill_records_invocation_context(self):
+        obj, _, mock_session = _make_base_instance()
+        contexts = []
+
+        class InvocationContext:
+            def __init__(self, **metadata):
+                self.metadata = metadata
+
+            def __enter__(self):
+                contexts.append(self.metadata)
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        mock_session.invocation_context.side_effect = lambda **metadata: InvocationContext(**metadata)
+        obj.initialize_decode_inputs(1, 1, CTX_LEN)
+
+        obj.run_prefill(prompt=["Hello world"], generation_len=None)
+
+        assert contexts[0]["phase"] == "prefill"
+        assert contexts[0]["prefill_chunk"] == 0
+        assert contexts[0]["logical_invocation"] == "prefill_chunk"
+        assert contexts[0]["is_prefill"] is True
+        assert contexts[0]["is_decode"] is False
+
     def test_run_prefill_generation_len_bounded_by_ctx_len(self):
         obj, _, _ = _make_base_instance(ctx_len=CTX_LEN)
         obj.initialize_decode_inputs(1, 1, CTX_LEN)
@@ -693,6 +732,13 @@ class TestRunPrefill:
         _, position_ids, _ = obj.run_prefill(prompt=["Hello world"], generation_len=None)
         assert position_ids.shape[0] == 1  # batch dim
 
+    def test_run_prefill_expands_qwen_style_position_ids_for_session(self):
+        obj, _, mock_session = _make_base_instance(position_ids_shape=[4, BATCH_SIZE, PREFILL_LEN])
+        obj.initialize_decode_inputs(1, 1, CTX_LEN)
+        obj.run_prefill(prompt=["Hello world"], generation_len=None)
+        first_inputs = mock_session.run.call_args_list[0].args[0]
+        assert first_inputs["position_ids"].shape == (4, BATCH_SIZE, PREFILL_LEN)
+
 
 # ---------------------------------------------------------------------------
 # Tests: run_decode (mocked session)
@@ -724,6 +770,30 @@ class TestRunDecode:
         obj.run_decode(decode_inputs, gen_len, automation=True)
         assert mock_session.run.called
 
+    def test_run_decode_records_invocation_context(self):
+        obj, tok, mock_session, decode_inputs, gen_len = self._setup_decode(3)
+        contexts = []
+
+        class InvocationContext:
+            def __init__(self, **metadata):
+                self.metadata = metadata
+
+            def __enter__(self):
+                contexts.append(self.metadata)
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        mock_session.invocation_context.side_effect = lambda **metadata: InvocationContext(**metadata)
+
+        obj.run_decode(decode_inputs, gen_len, automation=True)
+
+        assert contexts[0]["phase"] == "decode"
+        assert contexts[0]["decode_step"] == 1
+        assert contexts[0]["logical_invocation"] == "decode"
+        assert contexts[0]["is_prefill"] is False
+        assert contexts[0]["is_decode"] is True
+
     def test_run_decode_updates_generated_ids(self):
         obj, tok, mock_session, decode_inputs, gen_len = self._setup_decode(3)
         obj.run_decode(decode_inputs, gen_len, automation=True)
@@ -753,6 +823,18 @@ class TestRunDecode:
         # After decode, position_ids should have advanced
         final_pos = decode_inputs["position_ids"][0, -1].item()
         assert final_pos > initial_pos
+
+    def test_run_decode_qwen_style_position_ids_advance(self):
+        obj, _, _ = _make_base_instance(position_ids_shape=[4, BATCH_SIZE, PREFILL_LEN])
+        obj.initialize_decode_inputs(1, 1, 5)
+        outputs = {"logits": np.zeros((1, 1, VOCAB_SIZE), dtype=np.float32)}
+        outputs["logits"][0, 0, 42] = 1.0
+        obj.update_decode_input(outputs, np.array([[PREFILL_LEN]]), generation_len=3)
+        decode_inputs = obj.prepare_decode_inputs()
+        initial_pos = decode_inputs["position_ids"][..., 0].copy()
+        obj.run_decode(decode_inputs, 3, automation=True)
+        assert np.all(decode_inputs["position_ids"][..., 0] > initial_pos)
+        assert np.all(decode_inputs["position_ids"][..., 1:] == -1)
 
     def test_run_decode_generated_ids_are_valid_tokens(self):
         obj, tok, mock_session, decode_inputs, gen_len = self._setup_decode(3)
@@ -875,7 +957,7 @@ class TestPrefillChunking:
 class TestContinuousBatching:
     """run_continuous_batching_decode must handle the CB decode loop correctly."""
 
-    def _make_cb_instance(self, full_batch_size=2):
+    def _make_cb_instance(self, full_batch_size=2, enable_full_batch_prefill=False):
         from QEfficient.generation.text_generation_inference import QEffTextGenerationBase
 
         tok = _make_tokenizer()
@@ -926,6 +1008,7 @@ class TestContinuousBatching:
                 qpc_path="/fake/path/model.qpc",
                 ctx_len=CTX_LEN,
                 full_batch_size=full_batch_size,
+                enable_full_batch_prefill=enable_full_batch_prefill,
             )
         return obj, tok, mock_session
 
@@ -965,6 +1048,143 @@ class TestContinuousBatching:
         obj.run_prefill_for_all_inputs(prompt_queue, generation_len=None)
         assert len(prompt_queue) == 0
 
+    def test_continuous_batching_records_terminal_decode_schedule(self):
+        obj, _, mock_session = self._make_cb_instance(full_batch_size=2)
+        schedule_events = []
+        mock_session.input_dumper = SimpleNamespace(record_schedule_event=schedule_events.append)
+        obj.initialize_decode_inputs(2, 2, CTX_LEN)
+        obj.decode_input_ids[:] = np.array([[11], [12]], dtype=np.int64)
+        obj.decode_pos_ids[:] = np.array([[1], [1]], dtype=np.int64)
+        obj.generation_len[:] = 1
+        obj.generated_ids[:, 0] = obj.decode_input_ids[:, 0]
+        obj.batch_index = np.arange(2).reshape(-1, 1)
+
+        obj.run_continuous_batching_decode(deque(), generation_len=1)
+
+        event_types = [event["type"] for event in schedule_events]
+        assert event_types == [
+            "decode_invocation",
+            "slot_completed",
+            "slot_released",
+            "slot_completed",
+            "slot_released",
+        ]
+        assert schedule_events[0]["active_slots"] == [0, 1]
+        assert schedule_events[1]["reason"] == "generation_len"
+        assert schedule_events[1]["terminal_decode"] is True
+        assert schedule_events[3]["terminal_decode"] is True
+
+    def test_continuous_batching_records_replacement_prefill_schedule(self):
+        obj, tok, mock_session = self._make_cb_instance(full_batch_size=1)
+        schedule_events = []
+        mock_session.input_dumper = SimpleNamespace(record_schedule_event=schedule_events.append)
+        obj.initialize_decode_inputs(2, 1, CTX_LEN)
+        obj.decode_input_ids[:] = np.array([[11]], dtype=np.int64)
+        obj.decode_pos_ids[:] = np.array([[1]], dtype=np.int64)
+        obj.generation_len[:] = 1
+        obj.generated_ids[0, 0] = 11
+        obj.batch_index = np.arange(1).reshape(-1, 1)
+
+        obj.run_continuous_batching_decode(deque(["replacement"]), generation_len=1)
+
+        event_types = [event["type"] for event in schedule_events]
+        assert "replacement_prefill" in event_types
+        replacement_event = next(event for event in schedule_events if event["type"] == "replacement_prefill")
+        assert replacement_event["slot"] == 0
+        assert replacement_event["logical_prompt_index"] == 1
+        assert replacement_event["trigger"] == "generation_len"
+        assert replacement_event["queue_depth_before_pop"] == 1
+        assert replacement_event["queue_depth_after_pop"] == 0
+
+    def test_runtime_schedule_position_ids_do_not_assume_batch_major(self):
+        obj, _, _ = self._make_cb_instance(full_batch_size=2)
+        decode_inputs = {
+            "input_ids": np.array([[11], [12]], dtype=np.int64),
+            "position_ids": np.array(
+                [
+                    [[10], [20]],
+                    [[110], [120]],
+                    [[210], [220]],
+                    [[310], [320]],
+                ],
+                dtype=np.int64,
+            ),
+        }
+
+        position_ids = obj._runtime_schedule_position_ids(decode_inputs)
+
+        assert position_ids == [[10, 110, 210, 310], [20, 120, 220, 320]]
+        assert obj._runtime_schedule_position_id_for_slot(decode_inputs, 1) == [20, 120, 220, 320]
+
+    def test_continuous_batching_logs_non_batch_major_position_ids(self):
+        obj, _, mock_session = self._make_cb_instance(full_batch_size=2)
+        schedule_events = []
+        mock_session.input_dumper = SimpleNamespace(record_schedule_event=schedule_events.append)
+        obj.initialize_decode_inputs(2, 2, CTX_LEN)
+        obj.decode_input_ids[:] = np.array([[11], [12]], dtype=np.int64)
+        obj.decode_pos_ids = np.array(
+            [
+                [[10], [20]],
+                [[110], [120]],
+                [[210], [220]],
+                [[310], [320]],
+            ],
+            dtype=np.int64,
+        )
+        obj.generation_len[:] = 2
+        obj.generated_ids[:, 0] = obj.decode_input_ids[:, 0]
+        obj.batch_index = np.arange(2).reshape(-1, 1)
+
+        obj.run_continuous_batching_decode(deque(), generation_len=2)
+
+        decode_invocation = next(event for event in schedule_events if event["type"] == "decode_invocation")
+        slot_advanced = [event for event in schedule_events if event["type"] == "slot_advanced"]
+        assert decode_invocation["decode_position_ids"] == [[10, 110, 210, 310], [20, 120, 220, 320]]
+        assert slot_advanced[0]["next_position_id"] == [11, 111, 211, 311]
+
+    def test_full_batch_prefill_uses_full_batch_bindings(self):
+        obj, _, mock_session = self._make_cb_instance(full_batch_size=2, enable_full_batch_prefill=True)
+        obj.initialize_decode_inputs(2, 2, CTX_LEN)
+        prompt_queue = deque(["Hello", "World"])
+
+        obj.run_prefill_for_all_inputs(prompt_queue, generation_len=None)
+
+        prefill_inputs = mock_session.run.call_args_list[0][0][0]
+        assert prefill_inputs["input_ids"].shape == (2, PREFILL_LEN)
+        assert prefill_inputs["position_ids"].shape == (2, PREFILL_LEN)
+        assert prefill_inputs["batch_index"].shape == (2, 1)
+        assert prefill_inputs["batch_index"].tolist() == [[0], [1]]
+
+    def test_full_batch_prefill_supports_decode_sized_chunks(self):
+        obj, _, mock_session = self._make_cb_instance(full_batch_size=2, enable_full_batch_prefill=True)
+        obj._prefill_seq_len = 1
+        obj.initialize_decode_inputs(2, 2, CTX_LEN)
+        prompt_queue = deque(["Hello", "World"])
+
+        obj.run_prefill_for_all_inputs(prompt_queue, generation_len=None)
+
+        first_chunk_inputs = mock_session.run.call_args_list[0][0][0]
+        assert first_chunk_inputs["input_ids"].shape == (2, 1)
+        assert first_chunk_inputs["position_ids"].shape == (2, 1)
+        assert first_chunk_inputs["batch_index"].shape == (2, 1)
+
+    def test_full_batch_prefill_sends_block_table_and_slot_id_when_kv_blocked(self):
+        obj, _, mock_session = self._make_cb_instance(full_batch_size=2, enable_full_batch_prefill=True)
+        obj._prefill_seq_len = 1
+        obj.num_kv_blocks = 2
+        obj.kv_block_size = 16
+        obj.block_table = np.arange(4, dtype=np.int64).reshape(2, 2)
+        obj.initialize_decode_inputs(2, 2, CTX_LEN)
+        prompt_queue = deque(["Hello", "World"])
+
+        obj.run_prefill_for_all_inputs(prompt_queue, generation_len=None)
+
+        first_chunk_inputs = mock_session.run.call_args_list[0][0][0]
+        assert first_chunk_inputs["block_table"].shape == (2, 2)
+        assert first_chunk_inputs["block_table"].tolist() == [[0, 1], [2, 3]]
+        assert first_chunk_inputs["slot_id"].shape == (2,)
+        assert first_chunk_inputs["slot_id"].tolist() == [0, 0]
+
 
 # ---------------------------------------------------------------------------
 # Tests: _fetch_next_token_id
@@ -1002,6 +1222,138 @@ class TestFetchNextTokenId:
         assert token[0, 0] == 55
 
 
+class TestBfloat16GenerationRegression:
+    """CPU-only regression coverage for BF16 transport buffers and logits."""
+
+    @staticmethod
+    def _make_cloud_session(output_names):
+        session = SimpleNamespace()
+        session.output_names = output_names
+        session.binding_index_map = {name: index for index, name in enumerate(output_names)}
+        session.bindings = [SimpleNamespace(type=11) for _ in output_names]
+        session.aic_to_np_dtype_mapping = {11: np.dtype(np.float16)}
+        session.binding_is_bfloat16 = lambda name: True
+        return session
+
+    def test_bfloat16_to_float32_decodes_raw_patterns(self):
+        from QEfficient.generation.cloud_infer import _bfloat16_to_float32
+
+        raw = np.array([0x3F80, 0xC020, 0x4049], dtype=np.uint16).view(np.float16)
+        decoded = _bfloat16_to_float32(raw)
+
+        assert decoded.dtype == np.float32
+        np.testing.assert_allclose(decoded, [1.0, -2.5, 3.140625])
+
+    @pytest.mark.parametrize("output_name", ["logits", "language_model/logits"])
+    def test_build_outputs_decodes_plain_and_prefixed_bfloat16_logits(self, output_name):
+        from QEfficient.generation import cloud_infer
+
+        raw_logits = np.array([0x3F00, 0x3F80, 0x4000, 0xBF80, 0x4040, 0x4080, 0x3E80, 0x0000], dtype=np.uint16).view(
+            np.float16
+        )
+        raw_logits = raw_logits.reshape(1, 2, 4)
+        raw_vision = np.array([0x3F80, 0xC020], dtype=np.uint16).view(np.float16)
+        raw_kv = np.array([0x3F00, 0x4000], dtype=np.uint16).view(np.float16)
+        session = self._make_cloud_session([output_name, "vision_embeds", "past_key.0_RetainedState"])
+        qbuffers = [raw_logits, raw_vision, raw_kv]
+        output_qbuffers = [raw_logits, raw_vision, raw_kv]
+
+        outputs = cloud_infer.QAICInferenceSession._build_outputs(
+            session,
+            output_qbuffers,
+            qbuffers,
+            [(2, [1, 2, 4]), (2, [2]), (2, [2])],
+        )
+
+        logits = outputs[output_name]
+        assert logits.dtype == np.float32
+        assert logits.shape == (1, 2, 4)
+        np.testing.assert_array_equal(logits.argmax(2), [[2, 1]])
+        assert outputs["logits"] is logits
+        np.testing.assert_array_equal(outputs["vision_embeds"].view(np.uint16), raw_vision.view(np.uint16))
+        np.testing.assert_array_equal(outputs["past_key.0_RetainedState"].view(np.uint16), raw_kv.view(np.uint16))
+
+    def test_set_output_buffers_allocates_bfloat16_prefill_and_cb_buffers(self):
+        obj, _, session = _make_base_instance()
+        logits_index = session.binding_index_map["logits"]
+        session.bindings[logits_index].type = 11
+        session.aic_to_np_dtype_mapping[11] = np.dtype(np.float16)
+
+        obj._set_output_buffers(batch_size=2, sequence_length=4)
+
+        logits = session.set_buffers.call_args[0][0]["logits"]
+        assert logits.shape == (2, 4, VOCAB_SIZE)
+        assert logits.dtype == np.float16
+        assert logits.itemsize == 2
+
+    def test_set_output_buffers_allocates_bfloat16_continuous_batch_buffer(self):
+        obj, _, session = TestContinuousBatching()._make_cb_instance(full_batch_size=2)
+        logits_index = session.binding_index_map["logits"]
+        session.bindings[logits_index].type = 11
+        session.aic_to_np_dtype_mapping[11] = np.dtype(np.float16)
+
+        obj._set_output_buffers(batch_size=2, sequence_length=1)
+
+        logits = session.set_buffers.call_args[0][0]["logits"]
+        assert logits.shape == (2, 1, VOCAB_SIZE)
+        assert logits.dtype == np.float16
+        assert logits.itemsize == 2
+
+    def test_tlm_decode_allocates_bfloat16_buffer(self):
+        obj, _, session = _make_base_instance()
+        obj.is_tlm = True
+        obj.batch_size = 1
+        obj._decode_seq_len = 1
+        obj._vocab_size = VOCAB_SIZE
+        logits_index = session.binding_index_map["logits"]
+        session.bindings[logits_index].type = 11
+        session.aic_to_np_dtype_mapping[11] = np.dtype(np.float16)
+
+        obj.run_decode(
+            {"input_ids": np.zeros((1, 1), dtype=np.int64), "position_ids": np.zeros((1, 1), dtype=np.int64)},
+            generation_len=1,
+            automation=False,
+        )
+
+        logits = session.set_buffers.call_args[0][0]["logits"]
+        assert logits.shape == (1, 1, VOCAB_SIZE)
+        assert logits.dtype == np.float16
+        assert logits.itemsize == 2
+
+    @pytest.mark.parametrize("output_name", ["logits", "language_model/logits"])
+    def test_kv_dma_decodes_plain_and_prefixed_logits(self, output_name):
+        from QEfficient.generation._kv_dma_handoff import KvDmaHandoff
+
+        output_names = [output_name, "vision_embeds"]
+        session = SimpleNamespace(
+            cluster_id="decode",
+            stages=1,
+            input_names=[],
+            output_names=output_names,
+            binding_index_map={name: index for index, name in enumerate(output_names)},
+            bindings=[
+                SimpleNamespace(name=output_name, dims=[1, 1, 4], type=11),
+                SimpleNamespace(name="vision_embeds", dims=[2], type=11),
+            ],
+            aic_to_np_dtype_mapping={11: np.dtype(np.float16)},
+            binding_is_bfloat16=lambda name: True,
+        )
+        handoff = KvDmaHandoff(session)
+        handoff.init_buffer_maps()
+        raw_logits = np.array([0x3F00, 0x3F80, 0x4000, 0xBF80], dtype=np.uint16).view(np.float16).reshape(1, 1, 4)
+        raw_vision = np.array([0x3F80, 0xC020], dtype=np.uint16).view(np.float16)
+        handoff.output_buffers[0][output_name][:] = raw_logits
+        handoff.output_buffers[0]["vision_embeds"][:] = raw_vision
+
+        outputs = handoff.get_outputs(0)
+
+        assert outputs[output_name].dtype == np.float32
+        assert outputs[output_name].shape == (1, 1, 4)
+        assert outputs[output_name].argmax(2).item() == 2
+        assert outputs["logits"] is outputs[output_name]
+        np.testing.assert_array_equal(outputs["vision_embeds"].view(np.uint16), raw_vision.view(np.uint16))
+
+
 # ---------------------------------------------------------------------------
 # Tests: _set_output_buffers
 # ---------------------------------------------------------------------------
@@ -1030,6 +1382,13 @@ class TestSetOutputBuffers:
         obj._set_output_buffers(batch_size=1, sequence_length=1)
         call_args = mock_session.set_buffers.call_args[0][0]
         assert call_args["logits"].dtype == np.float32
+
+    def test_set_output_buffers_uses_binding_dtype_float16(self):
+        obj, _, mock_session = _make_base_instance()
+        mock_session.bindings[mock_session.binding_index_map["logits"]].type = 10
+        obj._set_output_buffers(batch_size=1, sequence_length=1)
+        call_args = mock_session.set_buffers.call_args[0][0]
+        assert call_args["logits"].dtype == np.float16
 
 
 # ---------------------------------------------------------------------------
@@ -1102,3 +1461,651 @@ class TestVisionHandlerInit:
         h = VisionHandler(qeff_model=None, vision_session=None, processor=None, tokenizer=None)
         with pytest.raises((ValueError, AttributeError)):
             h.prepare_vlm_inputs("image.jpg", "query", 128)
+
+    def test_cast_vision_inputs_preserves_bfloat16_payload(self):
+        from QEfficient.generation.embedding_handler import VisionHandler
+
+        vision_session = MagicMock()
+        vision_session.binding_is_bfloat16.side_effect = lambda name: name == "pixel_values"
+        handler = VisionHandler(qeff_model=None, vision_session=vision_session, processor=MagicMock(), tokenizer=None)
+        values = np.array([1.0, -2.5, np.pi], dtype=np.float32)
+        vision_inputs = {"pixel_values": values.copy(), "image_masks": values.copy()}
+
+        handler._cast_vision_inputs(vision_inputs, constants.VISION_FP16_INPUTS)
+
+        assert vision_inputs["pixel_values"].dtype == np.float16
+        np.testing.assert_array_equal(
+            vision_inputs["pixel_values"].view(np.uint16),
+            np.array([0x3F80, 0xC020, 0x4049], dtype=np.uint16),
+        )
+        np.testing.assert_array_equal(vision_inputs["image_masks"], values.astype(np.float16))
+
+
+def test_binding_is_bfloat16_uses_compiled_binding_type(monkeypatch):
+    from QEfficient.generation import cloud_infer
+
+    monkeypatch.setattr(cloud_infer, "aicapi", SimpleNamespace(BFLOAT16_TYPE=11), raising=False)
+    session = object.__new__(cloud_infer.QAICInferenceSession)
+    session.bindings = [SimpleNamespace(type=11), SimpleNamespace(type=1)]
+    session.binding_index_map = {"pixel_values": 0, "image_masks": 1}
+
+    assert session.binding_is_bfloat16("pixel_values") is True
+    assert session.binding_is_bfloat16("image_masks") is False
+    assert session.binding_is_bfloat16("missing") is False
+
+
+# ---------------------------------------------------------------------------
+# Helper: minimal VisionLanguageGeneration stub for unbound-method calls
+# ---------------------------------------------------------------------------
+
+
+def _make_vlg_stub(full_batch_size=None, prefill_seq_len=8):
+    """Build a minimal MagicMock as `self` for VisionLanguageGeneration unbound methods."""
+    obj = MagicMock()
+    obj.full_batch_size = full_batch_size
+    obj.include_sampler = False
+    obj.comp_ctx_lengths_prefill = None
+    obj._prefill_seq_len = prefill_seq_len
+    obj._lang_skip_buffers = []
+
+    session = MagicMock()
+    session.binding_index_map = {}
+    session.bindings = []
+    session.allowed_shapes = []
+    session.run.return_value = {}
+    obj._session = session
+    return obj
+
+
+def test_vlm_padding_uses_largest_vision_specialization():
+    from QEfficient.generation.vlm_generation import _max_allowed_sequence_length
+
+    session = SimpleNamespace(
+        binding_index_map={"vision_embeds": 1},
+        allowed_shapes=[
+            [(4, [1, 176, 8]), (2, [1, 176, 8])],
+            [(4, [1, 704, 8]), (2, [1, 704, 8])],
+        ],
+        bindings=[SimpleNamespace(dims=[1, 176, 8]), SimpleNamespace(dims=[1, 176, 8])],
+    )
+
+    assert _max_allowed_sequence_length(session, "vision_embeds", 1) == 704
+
+
+# ---------------------------------------------------------------------------
+# Tests: Gemma4 CB variant  (gemma4_cb.py / continuous_batching.py)
+#   full_batch_size=4, batch_size=1 per slot, continuous_batching=True,
+#   kv_offload=True (dual-QPC).
+# ---------------------------------------------------------------------------
+
+
+class TestGemma4CBVariant:
+    """Unit tests for the Gemma4 continuous-batching variant."""
+
+    def test_full_batch_size_stored_on_instance(self):
+        """CB instance must store full_batch_size=4."""
+        obj, _, _ = _make_base_instance(full_batch_size=4)
+        assert obj.full_batch_size == 4
+
+    def test_batch_index_shape(self):
+        """CB batch_index must have shape (full_batch_size, 1)."""
+        obj, _, _ = _make_base_instance(full_batch_size=4)
+        obj.initialize_decode_inputs(4, 4, 10)
+        obj.batch_index = np.arange(4).reshape(-1, 1)
+        assert obj.batch_index.shape == (4, 1)
+
+    def test_batch_index_values_sequential(self):
+        """CB batch_index values must be 0 … full_batch_size-1."""
+        obj, _, _ = _make_base_instance(full_batch_size=4)
+        obj.initialize_decode_inputs(4, 4, 10)
+        obj.batch_index = np.arange(4).reshape(-1, 1)
+        np.testing.assert_array_equal(obj.batch_index.flatten(), [0, 1, 2, 3])
+
+    def test_decode_inputs_contain_batch_index(self):
+        """prepare_decode_inputs in CB mode must include batch_index with shape (full_batch_size, 1)."""
+        obj, _, _ = _make_base_instance(full_batch_size=4)
+        obj.initialize_decode_inputs(4, 4, 10)
+        obj.batch_index = np.arange(4).reshape(-1, 1)
+        decode_inputs = obj.prepare_decode_inputs()
+        assert "batch_index" in decode_inputs
+        assert decode_inputs["batch_index"].shape == (4, 1)
+
+    def test_mm_token_type_ids_uses_full_batch_size(self):
+        """
+        _execute_chunked_prefill must allocate _decode_mm_token_type_ids with
+        full_batch_size rows, not the per-slot prefill batch size of 1.
+        Bug: shape was (1,1) causing a QPC dimension mismatch at decode time.
+        Fix: use self.full_batch_size when set.
+        """
+        from QEfficient.generation.vlm_generation import VisionLanguageGeneration
+
+        obj = _make_vlg_stub(full_batch_size=4, prefill_seq_len=8)
+        lang_inputs = {
+            "input_ids": np.zeros((1, 8), dtype=np.int64),
+            "position_ids": np.zeros((1, 8), dtype=np.int64),
+            "mm_token_type_ids": np.zeros((1, 8), dtype=np.int32),
+        }
+        VisionLanguageGeneration._execute_chunked_prefill(obj, lang_inputs, num_chunks=1)
+        assert obj._decode_mm_token_type_ids.shape == (4, 1), (
+            f"Expected (4, 1), got {obj._decode_mm_token_type_ids.shape}"
+        )
+
+    def test_cb_compile_signature_has_full_batch_size(self):
+        """DualQPC compile() must accept full_batch_size (CB compilation parameter)."""
+        import inspect
+
+        from QEfficient.transformers.models.modeling_auto import _QEffAutoModelForImageTextToTextDualQPC
+
+        sig = inspect.signature(_QEffAutoModelForImageTextToTextDualQPC.compile)
+        assert "full_batch_size" in sig.parameters
+
+
+# ---------------------------------------------------------------------------
+# Tests: Gemma4 regular variant  (gemma4_example.py)
+#   batch_size=1, no full_batch_size, kv_offload=True (dual-QPC).
+# ---------------------------------------------------------------------------
+
+
+class TestGemma4RegularVariant:
+    """Unit tests for the Gemma4 regular (non-CB) batching variant."""
+
+    def test_no_full_batch_size_on_instance(self):
+        """Regular variant instance must have full_batch_size=None."""
+        obj, _, _ = _make_base_instance(full_batch_size=None)
+        assert obj.full_batch_size is None
+
+    def test_decode_inputs_have_no_batch_index(self):
+        """Regular variant decode inputs must NOT include batch_index."""
+        obj, _, _ = _make_base_instance(full_batch_size=None)
+        obj.initialize_decode_inputs(1, 1, 10)
+        decode_inputs = obj.prepare_decode_inputs()
+        assert "batch_index" not in decode_inputs
+
+    def test_decode_input_ids_shape(self):
+        """Regular variant decode input_ids must be (batch_size, 1)."""
+        obj, _, _ = _make_base_instance(batch_size=1, full_batch_size=None)
+        obj.initialize_decode_inputs(1, 1, 10)
+        decode_inputs = obj.prepare_decode_inputs()
+        assert decode_inputs["input_ids"].shape == (1, 1)
+
+    def test_mm_token_type_ids_absent_from_decode_when_not_set(self):
+        """VLM prepare_decode_inputs must omit mm_token_type_ids when attribute is not set."""
+        from QEfficient.generation.text_generation_inference import QEffTextGenerationBase
+        from QEfficient.generation.vlm_generation import VisionLanguageGeneration
+
+        obj = object.__new__(VisionLanguageGeneration)
+        obj._decode_cross_attention_mask = None
+        obj.batch_index = None
+        # _decode_mm_token_type_ids intentionally absent (regular variant never sets it via text-only path)
+
+        with patch.object(QEffTextGenerationBase, "prepare_decode_inputs", return_value={}):
+            result = VisionLanguageGeneration.prepare_decode_inputs(obj)
+        assert "mm_token_type_ids" not in result
+
+    def test_regular_compile_signature_has_skip_vision(self):
+        """DualQPC compile() must accept skip_vision (used by gemma4_example text-only path)."""
+        import inspect
+
+        from QEfficient.transformers.models.modeling_auto import _QEffAutoModelForImageTextToTextDualQPC
+
+        sig = inspect.signature(_QEffAutoModelForImageTextToTextDualQPC.compile)
+        assert "skip_vision" in sig.parameters
+
+
+# ---------------------------------------------------------------------------
+# Tests: Gemma4 diss variant  (gemma4_diss.py)
+#   Separate prefill-only QPC + decode-only QPC, raw QAICInferenceSession.
+#   Uses prefill_only=True, retain_full_kv=True, enable_chunking=True,
+#   skip_lang=True (vision QPC) and skip_vision=True (lang QPCs).
+# ---------------------------------------------------------------------------
+
+
+class TestGemma4DissVariant:
+    """Unit tests for the Gemma4 dissected (split prefill/decode QPC) variant."""
+
+    def test_compile_signature_has_prefill_only(self):
+        """DualQPC compile() must accept prefill_only (required for diss prefill QPC)."""
+        import inspect
+
+        from QEfficient.transformers.models.modeling_auto import _QEffAutoModelForImageTextToTextDualQPC
+
+        sig = inspect.signature(_QEffAutoModelForImageTextToTextDualQPC.compile)
+        assert "prefill_only" in sig.parameters
+
+    def test_compile_signature_has_enable_chunking(self):
+        """DualQPC compile() must accept enable_chunking (used with prefill_only in diss)."""
+        import inspect
+
+        from QEfficient.transformers.models.modeling_auto import _QEffAutoModelForImageTextToTextDualQPC
+
+        sig = inspect.signature(_QEffAutoModelForImageTextToTextDualQPC.compile)
+        assert "enable_chunking" in sig.parameters
+
+    def test_compile_signature_has_skip_lang(self):
+        """DualQPC compile() must accept skip_lang (vision-only QPC in diss)."""
+        import inspect
+
+        from QEfficient.transformers.models.modeling_auto import _QEffAutoModelForImageTextToTextDualQPC
+
+        sig = inspect.signature(_QEffAutoModelForImageTextToTextDualQPC.compile)
+        assert "skip_lang" in sig.parameters
+
+    def test_num_chunks_ceiling_division(self):
+        """Diss variant computes num_chunks via ceiling division: -(length // -prefill_seq_len)."""
+        PREFILL_SEQ_LEN = 296
+        cases = [(296, 1), (297, 2), (592, 2), (593, 3), (1, 1)]
+        for input_len, expected in cases:
+            got = -(input_len // -PREFILL_SEQ_LEN)
+            assert got == expected, f"input_len={input_len}: expected {expected}, got {got}"
+
+    def test_padded_len_is_multiple_of_prefill_seq_len(self):
+        """Diss pads inputs to an exact multiple of PREFILL_SEQ_LEN before chunking."""
+        PREFILL_SEQ_LEN = 296
+        for input_ids_length in [1, 100, 296, 297, 500, 592, 593]:
+            num_chunks = -(input_ids_length // -PREFILL_SEQ_LEN)
+            padded_len = num_chunks * PREFILL_SEQ_LEN
+            assert padded_len % PREFILL_SEQ_LEN == 0
+            assert padded_len >= input_ids_length
+
+    def test_mm_token_type_ids_sliced_per_chunk(self):
+        """Diss prefill loop must slice mm_token_type_ids to [prefill_seq_len] tokens per chunk."""
+        PREFILL_SEQ_LEN = 8
+        BS, num_chunks = 1, 3
+        total_len = num_chunks * PREFILL_SEQ_LEN
+        mm = np.arange(total_len, dtype=np.int32).reshape(BS, -1)
+
+        for i in range(num_chunks):
+            chunk = mm[..., i * PREFILL_SEQ_LEN : (i + 1) * PREFILL_SEQ_LEN]
+            assert chunk.shape == (BS, PREFILL_SEQ_LEN)
+            np.testing.assert_array_equal(
+                chunk[0],
+                np.arange(i * PREFILL_SEQ_LEN, (i + 1) * PREFILL_SEQ_LEN, dtype=np.int32),
+            )
+
+    def test_decode_inputs_exclude_mm_token_type_ids(self):
+        """Diss decode inputs are built without mm_token_type_ids (decode QPC is vision-free)."""
+        # Reproduce the diss decode_inputs construction from gemma4_diss.py
+        logits = np.zeros((1, 1, 100), dtype=np.float32)
+        logits[0, 0, 42] = 1.0
+        position_ids = np.array([[10]])
+
+        decode_inputs = {
+            "input_ids": np.argmax(logits).reshape(1, 1),
+            "position_ids": position_ids + 1,
+            "image_idx": np.array([[0]], dtype=np.int64),
+        }
+        assert "mm_token_type_ids" not in decode_inputs
+
+
+@pytest.mark.cpu_only
+def test_runner_io_resolves_exporter_generated_logits_symbols():
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import _resolve_output_shape
+
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["Castlogits_dim_0", "Castlogits_dim_1", 32000])
+
+    assert _resolve_output_shape(logits, {"seq_len": 1}, fallback_batch_size=1) == [1, 1, 32000]
+
+
+@pytest.mark.cpu_only
+def test_custom_io_maps_derive_precisions_and_item_sizes_from_one_yaml_load(tmp_path, monkeypatch):
+    from QEfficient.generation import generation_helpers
+
+    (tmp_path / "custom_io.yaml").write_text(
+        """ - IOName: vision_embeds
+   Precision: bfloat16
+
+ - IOName: logits
+   Precision: float32
+
+ - IOName: opaque_tensor
+   Precision: custom_precision
+
+ - IOName: missing_precision
+"""
+    )
+    yaml_load_count = 0
+    safe_load = generation_helpers.yaml.safe_load
+
+    def counting_safe_load(payload):
+        nonlocal yaml_load_count
+        yaml_load_count += 1
+        return safe_load(payload)
+
+    monkeypatch.setattr(generation_helpers.yaml, "safe_load", counting_safe_load)
+
+    precision_map, item_size_map = generation_helpers._custom_io_maps(tmp_path)
+
+    assert yaml_load_count == 1
+    assert precision_map == {
+        "vision_embeds": "bfloat16",
+        "logits": "float32",
+        "opaque_tensor": "custom_precision",
+    }
+    assert item_size_map == {"vision_embeds": 2, "logits": 4}
+
+
+@pytest.mark.cpu_only
+def test_runner_metadata_reuses_loaded_onnx_across_runner_helpers(tmp_path, monkeypatch):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation import generation_helpers, runner_io
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1])
+    batch_index = helper.make_tensor_value_info("batch_index", TensorProto.INT64, [1, 1])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 4])
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(
+        helper.make_model(helper.make_graph([], "runner_metadata", [input_ids, batch_index], [logits])), onnx_path
+    )
+
+    load_count = 0
+    onnx_load = generation_helpers.onnx.load
+
+    def counting_load(*args, **kwargs):
+        nonlocal load_count
+        load_count += 1
+        return onnx_load(*args, **kwargs)
+
+    monkeypatch.setattr(generation_helpers.onnx, "load", counting_load)
+
+    runner_metadata = generation_helpers.RunnerMetadata.from_paths(onnx_path, tmp_path)
+    host_inputs = {"input_ids": np.array([[1]], dtype=np.int64)}
+    generation_helpers._add_specialization_control_inputs(runner_metadata, host_inputs, {"batch_size": 1})
+    host_inputs = generation_helpers._filter_graph_inputs(runner_metadata, host_inputs, {"extra": np.array([[0]])})
+
+    runner_io.write_runner_io_bundle(
+        runner_metadata=runner_metadata,
+        specialization={"batch_size": 1, "seq_len": 1},
+        host_inputs=host_inputs,
+    )
+
+    assert load_count == 1
+
+
+@pytest.mark.cpu_only
+def test_graph_input_filter_selects_model_specific_vision_metadata(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import RunnerMetadata, _filter_graph_inputs
+
+    pixel_values = helper.make_tensor_value_info("pixel_values", TensorProto.FLOAT, [1, 3, 2, 2])
+    image_grid_thw = helper.make_tensor_value_info("image_grid_thw", TensorProto.INT64, [1, 3])
+    graph = helper.make_graph([], "vision_inputs", [pixel_values, image_grid_thw], [pixel_values, image_grid_thw])
+    onnx_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(graph), onnx_path)
+
+    runner_metadata = RunnerMetadata.from_paths(onnx_path, tmp_path)
+
+    inputs = _filter_graph_inputs(
+        runner_metadata,
+        {"pixel_values": np.ones((1, 3, 2, 2), dtype=np.float32)},
+        {"image_grid_thw": np.array([[1, 2, 2]]), "input_ids": np.array([[1]])},
+    )
+
+    assert set(inputs) == {"pixel_values", "image_grid_thw"}
+    np.testing.assert_array_equal(inputs["image_grid_thw"], [[1, 2, 2]])
+
+
+@pytest.mark.cpu_only
+def test_cross_qpc_output_shapes_follow_language_input_contract(tmp_path):
+    from types import SimpleNamespace
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.generation_helpers import _cross_qpc_output_shapes
+
+    vision_output = helper.make_tensor_value_info(
+        "vision_embeds", TensorProto.FLOAT, ["opaque_batch", "opaque_tokens", "opaque_width"]
+    )
+    vision_path = tmp_path / "vision.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "vision", [], [vision_output])), vision_path)
+
+    language_input = helper.make_tensor_value_info(
+        "vision_embeds", TensorProto.FLOAT, ["vision_batch_size", "vision_size", 8]
+    )
+    language_path = tmp_path / "language.onnx"
+    onnx.save(helper.make_model(helper.make_graph([], "language", [language_input], [language_input])), language_path)
+    model = SimpleNamespace(
+        vision_model=SimpleNamespace(onnx_path=vision_path),
+        lang_model=SimpleNamespace(onnx_path=language_path),
+    )
+
+    assert _cross_qpc_output_shapes(model, {"batch_size": 1, "vision_size": 187}) == {"vision_embeds": [1, 187, 8]}
+
+    lang_compile_dir = tmp_path / "lang-qpc"
+    lang_compile_dir.mkdir()
+    (lang_compile_dir / "specializations.json").write_text(
+        json.dumps(
+            {
+                "specializations": [
+                    {
+                        "name": "Prefill",
+                        "symbols": {
+                            "batch_size": "1",
+                            "seq_len": "128",
+                            "ctx_len": "3000",
+                            "vision_batch_size": "1",
+                            "vision_size": "187",
+                        },
+                    }
+                ]
+            }
+        )
+    )
+    model.lang_model.compile_artifacts_path = lang_compile_dir
+    assert _cross_qpc_output_shapes(model, {"batch_size": 1, "img_size": 336}) == {"vision_embeds": [1, 187, 8]}
+
+    model.lang_model.onnx_path = None
+    model.model = SimpleNamespace(config=SimpleNamespace(text_config=SimpleNamespace(hidden_size=8)))
+    assert _cross_qpc_output_shapes(model, {"batch_size": 1, "vision_size": 187}) == {"vision_embeds": [1, 187, 8]}
+
+
+@pytest.mark.cpu_only
+def test_causal_lm_runner_bundle_uses_live_prefill_preparation(tmp_path):
+    from types import SimpleNamespace
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_causal_lm_runner_bundle
+
+    class FakeTokenizer:
+        padding_side = "left"
+        pad_token_id = None
+        eos_token_id = 0
+
+        def __call__(self, prompt, return_tensors, padding, max_length=None):
+            del return_tensors
+            prompts = prompt if isinstance(prompt, list) else [prompt]
+            input_ids = np.array([[5 + index, 6 + index, 7 + index] for index, _ in enumerate(prompts)], dtype=np.int64)
+            attention_mask = np.ones_like(input_ids)
+            if padding == "max_length":
+                pad_width = max_length - input_ids.shape[1]
+                input_ids = np.pad(input_ids, ((0, 0), (0, pad_width)))
+                attention_mask = np.pad(attention_mask, ((0, 0), (0, pad_width)))
+            return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 4])
+    position_ids = helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1, 4])
+    past_key = helper.make_tensor_value_info("past_key.0", TensorProto.FLOAT, [1, 2, 8, 4])
+    batch_index = helper.make_tensor_value_info("batch_index", TensorProto.INT64, [1, 1])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 10])
+    retained_key = helper.make_tensor_value_info("past_key.0_RetainedState", TensorProto.FLOAT, [1, 2, 8, 4])
+    graph = helper.make_graph(
+        [
+            helper.make_node("Identity", ["past_key.0"], ["past_key.0_RetainedState"]),
+            helper.make_node(
+                "Constant", [], ["logits"], value=helper.make_tensor("value", TensorProto.FLOAT, [1, 1, 10], [0.0] * 10)
+            ),
+        ],
+        "causal_runner",
+        [input_ids, position_ids, past_key, batch_index],
+        [logits, retained_key],
+    )
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(graph), onnx_path)
+    compile_dir = tmp_path / "qpc-hash"
+    compile_dir.mkdir()
+    (compile_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"batch_size": 1, "full_batch_size": 4, "seq_len": 4, "ctx_len": 8}]})
+    )
+    qeff_model = SimpleNamespace(
+        qpc_path=None,
+        compile_artifacts_path=compile_dir,
+        onnx_path=onnx_path,
+        model=SimpleNamespace(config=SimpleNamespace(n_head=2, n_embd=8)),
+    )
+
+    tokenizer = FakeTokenizer()
+    io_dir = write_causal_lm_runner_bundle(model=qeff_model, tokenizer=tokenizer, prompts=["hello"])
+
+    entries = json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+    assert tokenizer.padding_side == "right"
+    assert tokenizer.pad_token_id == tokenizer.eos_token_id
+    assert [entry["map-to"] for entry in entries] == ["input_ids", "position_ids", "batch_index", "logits"]
+    assert np.fromfile(io_dir / "data/input_ids.raw", dtype=np.int64).tolist() == [5, 6, 7, 0]
+    assert np.fromfile(io_dir / "data/position_ids.raw", dtype=np.int64).tolist() == [0, 1, 2, -1]
+    assert np.fromfile(io_dir / "data/batch_index.raw", dtype=np.int64).tolist() == [0]
+
+
+@pytest.mark.cpu_only
+def test_causal_lm_runner_bundle_matches_compiled_batch_size(tmp_path):
+    from types import SimpleNamespace
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_causal_lm_runner_bundle
+
+    class FakeTokenizer:
+        padding_side = "right"
+        pad_token_id = 0
+        eos_token_id = 0
+
+        def __call__(self, prompt, return_tensors, padding, max_length=None):
+            del return_tensors
+            prompts = prompt if isinstance(prompt, list) else [prompt]
+            input_ids = np.array([[index + 1, index + 2] for index, _ in enumerate(prompts)], dtype=np.int64)
+            attention_mask = np.ones_like(input_ids)
+            if padding == "max_length":
+                pad_width = max_length - input_ids.shape[1]
+                input_ids = np.pad(input_ids, ((0, 0), (0, pad_width)))
+                attention_mask = np.pad(attention_mask, ((0, 0), (0, pad_width)))
+            return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [2, 4])
+    position_ids = helper.make_tensor_value_info("position_ids", TensorProto.INT64, [2, 4])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [2, 1, 10])
+    graph = helper.make_graph([], "causal_runner_bs2", [input_ids, position_ids], [logits])
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(graph), onnx_path)
+    compile_dir = tmp_path / "qpc-hash"
+    compile_dir.mkdir()
+    (compile_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"batch_size": 2, "seq_len": 4, "ctx_len": 8}]})
+    )
+    qeff_model = SimpleNamespace(
+        qpc_path=None,
+        compile_artifacts_path=compile_dir,
+        onnx_path=onnx_path,
+        model=SimpleNamespace(config=SimpleNamespace(n_head=2, n_embd=8)),
+    )
+
+    io_dir = write_causal_lm_runner_bundle(model=qeff_model, tokenizer=FakeTokenizer(), prompts=["hello"])
+
+    entries = json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+    input_dims = {entry["map-to"]: entry["dims"] for entry in entries if entry["io-direction"] == "in"}
+    assert input_dims["input_ids"] == [2, 4]
+    assert input_dims["position_ids"] == [2, 4]
+    assert np.fromfile(io_dir / "data/input_ids.raw", dtype=np.int64).tolist() == [1, 2, 0, 0, 2, 3, 0, 0]
+    assert np.fromfile(io_dir / "data/position_ids.raw", dtype=np.int64).tolist() == [0, 1, -1, -1, 0, 1, -1, -1]
+
+
+@pytest.mark.cpu_only
+def test_vlm_prefill_slice_ignores_ragged_past_key_values():
+    from QEfficient.generation.generation_helpers import _slice_vlm_prefill_inputs
+
+    ragged_past_key_values = (
+        (np.zeros((1, 2, 4, 8), dtype=np.float32), np.zeros((1, 2, 4, 8), dtype=np.float32)),
+        (np.zeros((1, 2, 1, 8), dtype=np.float32),),
+    )
+    with pytest.raises(ValueError):
+        np.asarray(ragged_past_key_values)
+
+    host_inputs = _slice_vlm_prefill_inputs(
+        {
+            "input_ids": np.array([[1, 2, 3, 4]], dtype=np.int64),
+            "position_ids": np.array([[0, 1, 2, 3]], dtype=np.int64),
+            "past_key_values": ragged_past_key_values,
+        },
+        prefill_seq_len=2,
+    )
+
+    assert set(host_inputs) == {"input_ids", "position_ids"}
+    np.testing.assert_array_equal(host_inputs["input_ids"], np.array([[1, 2]], dtype=np.int64))
+    np.testing.assert_array_equal(host_inputs["position_ids"], np.array([[0, 1]], dtype=np.int64))
+
+
+@pytest.mark.cpu_only
+def test_single_qpc_vlm_runner_bundle_matches_compiled_batch_size(tmp_path):
+    from types import SimpleNamespace
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    from QEfficient.generation.runner_io import write_single_qpc_vlm_runner_bundle
+
+    class FakeVisionHandler:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+        def prepare_processor_inputs(self, image, prompt, prefill_seq_len):
+            del image, prompt
+            return (
+                {"pixel_values": np.array([[11.0, 12.0, 13.0]], dtype=np.float32)},
+                {
+                    "input_ids": np.array([[1, 2, 0, 0]], dtype=np.int64)[:, :prefill_seq_len],
+                    "position_ids": np.array([[0, 1, -1, -1]], dtype=np.int64)[:, :prefill_seq_len],
+                    "image_idx": np.array([[0]], dtype=np.int64),
+                },
+                1,
+            )
+
+    input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, [2, 4])
+    position_ids = helper.make_tensor_value_info("position_ids", TensorProto.INT64, [2, 4])
+    image_idx = helper.make_tensor_value_info("image_idx", TensorProto.INT64, [2, 1])
+    pixel_values = helper.make_tensor_value_info("pixel_values", TensorProto.FLOAT, [2, 3])
+    logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, [2, 1, 10])
+    graph = helper.make_graph([], "single_qpc_vlm_bs2", [input_ids, position_ids, image_idx, pixel_values], [logits])
+    onnx_path = tmp_path / "vlm.onnx"
+    onnx.save(helper.make_model(graph), onnx_path)
+    compile_dir = tmp_path / "qpc-hash"
+    compile_dir.mkdir()
+    (compile_dir / "specializations.json").write_text(
+        json.dumps({"specializations": [{"batch_size": 2, "seq_len": 4, "ctx_len": 8}]})
+    )
+    qeff_model = SimpleNamespace(
+        qpc_path=None,
+        compile_artifacts_path=compile_dir,
+        onnx_path=onnx_path,
+        model=SimpleNamespace(config=SimpleNamespace(model_type="fake_vlm")),
+    )
+
+    with patch("QEfficient.generation.embedding_handler.VisionHandler", FakeVisionHandler):
+        io_dir = write_single_qpc_vlm_runner_bundle(
+            model=qeff_model, processor=MagicMock(), images=["image"], prompts=["prompt"]
+        )
+
+    entries = json.loads((io_dir / "aic_batch_io.json").read_text())["IO-files"][0]
+    input_dims = {entry["map-to"]: entry["dims"] for entry in entries if entry["io-direction"] == "in"}
+    assert input_dims["input_ids"] == [2, 4]
+    assert input_dims["position_ids"] == [2, 4]
+    assert input_dims["image_idx"] == [2, 1]
+    assert input_dims["pixel_values"] == [2, 3]
+    assert np.fromfile(io_dir / "data/input_ids.raw", dtype=np.int64).tolist() == [1, 2, 0, 0, 1, 2, 0, 0]
+    assert np.fromfile(io_dir / "data/pixel_values.raw", dtype=np.float32).tolist() == [11.0, 12.0, 13.0] * 2

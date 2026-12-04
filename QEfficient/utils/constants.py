@@ -8,13 +8,19 @@
 import os
 from dataclasses import dataclass
 
+from QEfficient.utils.hardware_utils import (
+    get_default_aic_hw_version,
+    get_default_num_cores,
+    get_default_vtcm_size_threshold,
+)
+
 UTILS_DIR = os.path.dirname(os.path.abspath(__file__))
 QEFF_DIR = os.path.dirname(UTILS_DIR)
 ROOT_DIR = os.path.dirname(QEFF_DIR)
 QEFF_CACHE_DIR_NAME = "qeff_cache"
-
 ONNX_EXPORT_EXAMPLE_BATCH_SIZE = 1
 ONNX_EXPORT_EXAMPLE_SEQ_LEN = 32
+MOE_PREFILL_PACKED_CHUNK_SIZE = 256
 ONNX_EXPORT_EXAMPLE_FBS = 4
 ONNX_EXPORT_EXAMPLE_NLK = 2  # Number of Logits to Keep
 ONNX_EXPORT_MAX_NUM_IMAGES = 1
@@ -23,9 +29,16 @@ ONNX_EXPORT_IMAGE_WIDTH = 560
 ONNX_EXPORT_IMAGE_LENGHT = 560
 ONNX_EXPORT_IMAGE_DEPTH = 3
 ONNX_EXPORT_CTX_LEN = 1024
+DYNAMO_DIM_MAX_BATCH_SIZE = 1024
+DYNAMO_DIM_MIN_COMP_CTX_LENGTHS = 4
+
+DEFAULT_AIC_HW_VERSION = get_default_aic_hw_version()
 
 NPI_MAPPING = {
     "google/gemma-3-4b-it": os.path.join(
+        QEFF_DIR, "transformers", "models", "gemma3", "configs", "fp32_nodes_gemma3_4b.yaml"
+    ),
+    "tiny-random/gemma-3": os.path.join(
         QEFF_DIR, "transformers", "models", "gemma3", "configs", "fp32_nodes_gemma3_4b.yaml"
     ),
     "google/gemma-3-27b-it": os.path.join(
@@ -34,10 +47,10 @@ NPI_MAPPING = {
 }
 
 # Blocking defaults
-VTCM_SIZE_THRESHOLD = 8 * 1024 * 1024 * 0.75
+VTCM_SIZE_THRESHOLD = get_default_vtcm_size_threshold(DEFAULT_AIC_HW_VERSION)
 
 # Compiler defaults
-DEFAULT_AIC_NUM_CORES = 16
+DEFAULT_AIC_NUM_CORES = get_default_num_cores(DEFAULT_AIC_HW_VERSION)
 DEFAULT_AIC_MXPF6_MATMUL = False
 # Hashing defaults
 HASH_HEXDIGEST_STR_LEN = 16
@@ -57,6 +70,7 @@ KWARGS_INCLUSION_LIST = [
 
 # Minimum value for causal mask
 MIN_MASKED_ATTENTION_VALUE = float("-inf")
+HEADPAR_MASKED_ATTENTION_VALUE = -3.0e4
 
 
 # Store the qeff_models inside the ~/.cache directory or over-ride with an env variable.
@@ -95,14 +109,30 @@ ONNX_EXPORT_EXAMPLE_TEMPERATURES = 0.80
 ONNX_EXPORT_EXAMPLE_MAX_TOP_K_IDS = 512
 ONNX_EXPORT_EXAMPLE_TOP_PS = 0.80
 ONNX_EXPORT_EXAMPLE_MIN_PS = 0.99
-ONNX_EXPORT_OPSET = 17
+ONNX_LEGACY_EXPORT_OPSET = 17
+ONNX_DYNAMO_EXPORT_OPSET = 21
+ONNX_EXPORT_OPSET = ONNX_LEGACY_EXPORT_OPSET
 FILE_CHUNK_SIZE_DEFAULT = 10 * 2**30  # 10 GB
 SIZE_THRESHOLD_DEFAULT = 1024
+SUPPORTED_RETAINED_STATE_DTYPES = {"float16", "mxfp6", "mxint8"}
+
+# Retained-state layout is part of the exported model ABI. Bump this value
+# whenever Qwen3.5-MoE changes the shape/order of its externally visible state.
+QWEN3_5_MOE_CONV_STATE_LAYOUT_VERSION = "channel_last_v1"
+
+
+def get_onnx_export_opset(dynamo: bool = False) -> int:
+    return ONNX_DYNAMO_EXPORT_OPSET if dynamo else ONNX_LEGACY_EXPORT_OPSET
 
 
 COMPILER = ["/opt/qti-aic/exec/qaic-compile", "-aic-hw"]
-DEFAULT_AIC_HW_VERSION = "ai100"
+
 ONNX_TRANSFORM_MEMORY_CLEANUP_INTERVAL = 100
+
+# Generic config key aliases used across model families.
+ATTENTION_HEAD_CONFIG_KEYS = ("num_attention_heads", "n_head", "n_heads", "num_heads")
+KV_HEAD_CONFIG_KEYS = ("num_key_value_heads", "n_kv_heads", "num_kv_heads", "effective_n_kv_heads")
+HIDDEN_SIZE_CONFIG_KEYS = ("hidden_size", "n_embd", "d_model")
 
 # InternVL constants
 # Fixing the feature size with reference to OpenGVLab/InternVL2_5-1B, OpenGVLab/InternVL2_5-38B and OpenGVLab/InternVL2_5-78B
@@ -132,11 +162,17 @@ GRANITEVISION_CTX_LEN = 6000
 GRANITEVISION_NUM_CHANNELS = 3
 
 VISION_MXFP6_MATMUL = False
+VISION_FP16_INPUTS = {"pixel_values", "image_masks"}
+
 # Llama4 Constants
 LLAMA4_ATTENTION_CHUNK_SIZE = 8192
 LLAMA4_MAX_POSITION_EMBEDDINGS = 65536
 
-# DeepSeek Kimi-k2 Constant
+# DeepSeek Kimi-k2.5 Constants
+KIMI_PATCH_SIZE = 14
+KIMI_EXAMPLE_IMAGE_NUM_IMAGE_TOKENS = 600
+KIMI_EXAMPLE_IMAGE_NUM_PATCHES_HEIGHT = 30
+KIMI_EXAMPLE_IMAGE_NUM_PATCHES_WIDTH = 80
 MAX_POSITION_EMBEDDINGS = 32768
 FP16_BYTES = 2
 DEFAULT_NUM_HEADS = 64
@@ -149,10 +185,14 @@ WAV2VEC2_MAX_SEQ_LEN = 480000  # 30 seconds of audio at 16 kHz sampling rate (16
 # Qwen2_5_vl Constants
 QWEN2_5_VL_HEIGHT = 354
 QWEN2_5_VL_WIDTH = 536
+IMAGE_FACTOR_QWEN_2_5 = 28
+IMAGE_MIN_TOKEN_NUM = 4
+IMAGE_MAX_TOKEN_NUM = 16384
 
 # Qwen3_vl Constanst
 QWEN3_VL_HEIGHT = 354
 QWEN3_VL_WIDTH = 536
+IMAGE_FACTOR_QWEN_3 = 32
 
 # Modules to cache while clearing the pytorch weights
 CACHE_MODULES = ["get_output_names", "get_dummy_inputs", "get_onnx_dynamic_axes", "get_specializations"]
@@ -202,6 +242,9 @@ CCL_MAX_ELEMENTS_LISTS = 5
 CCL_START_CTX_LEN = 4096
 CCL_MIN_CTX_LEN = 1024
 CCL_UNIQNE_STEP = 32
+
+# constant for scaling down FC layer for dflash
+_DFLASH_TARGET_ABSMAX = 128.0
 
 # used for gpt-oss prefill-only model Q-blocking
 GPT_OSS_PREFILL_Q_BLOCK_SIZE = 256
@@ -316,3 +359,43 @@ class QnnConstants:
         },
         "SKIP_QNN_CONVERTER_STEP": False,
     }
+
+
+_KNOWN_DECODER_LAYER_ATTR_PATHS = (
+    "layers",
+    "h",
+    "model.layers",
+    "model.h",
+    "decoder.layers",
+    "model.decoder.layers",
+    "encoder.layer",
+    "encoder.layers",
+    "model.encoder.layer",
+    "model.encoder.layers",
+    "transformer.h",
+    "transformer.layers",
+    "model.transformer.h",
+    "model.transformer.layers",
+    "language_model.layers",
+    "language_model.model.layers",
+    "llm.layers",
+    "llm.model.layers",
+    "vision_model.encoder.layers",
+    "vision_model.transformer.layers",
+    "model.vision_model.encoder.layers",
+    "model.vision_model.transformer.layers",
+    "vision_tower.transformer.layers",
+    "vision_tower.vision_model.encoder.layers",
+    "model.vision_tower.transformer.layers",
+    "model.vision_tower.vision_model.encoder.layers",
+)
+
+_KNOWN_DECODER_LAYER_SUFFIXES = (
+    ".layers",
+    ".layer",
+    ".h",
+    ".blocks",
+    ".block",
+    ".encoder_layers",
+    ".decoder_layers",
+)

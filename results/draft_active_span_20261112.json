@@ -1,0 +1,19 @@
+{
+  "date": "2026-11-12",
+  "scope": "captured-input draft optimization; not end-to-end acceptance or quality",
+  "historical_measurement": true,
+  "fresh_publication_device_run": false,
+  "hardware": {"family": "AI100", "draft_devices": 1, "cores_per_device": 16},
+  "retained_context": 4096,
+  "timing_boundary": "host wall time around sequential draft calls",
+  "original_step_mean_ms": 7.3425,
+  "optimized_step_mean_ms": 6.270833508333333,
+  "original_sequential_calls_per_second": 136.19,
+  "optimized_sequential_calls_per_second": 159.47,
+  "optimized_measured_calls": 600,
+  "optimized_repeats": 3,
+  "teacher_forced_proposal_tokens_preserved": 1100,
+  "free_running_proposal_tokens_preserved": 1100,
+  "full_model_correctness_established": false,
+  "source_artifacts": ["eagle4-dlm1c16-profile-active-context.json", "eagle4-dlm-active-context-parity.json"]
+}

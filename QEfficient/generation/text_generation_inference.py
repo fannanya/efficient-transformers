@@ -8,7 +8,9 @@
 import json
 import os
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -16,11 +18,14 @@ import numpy as np
 import transformers
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
-from QEfficient.generation.cloud_infer import QAICInferenceSession
+from QEfficient.generation.cloud_infer import QAICInferenceSession, is_retained_state_name
+from QEfficient.generation.generation_helpers import build_prefill_inputs, prepare_tokenizer, slice_prefill_inputs
 from QEfficient.utils import padding_check_and_fix
 from QEfficient.utils.constants import Constants
-from QEfficient.utils.logging_utils import logger
+from QEfficient.utils.logging_utils import QEFFLogger
 from QEfficient.utils.sampler_utils import validate_sampler_inputs
+
+logger = QEFFLogger.get_logger("INFRA")
 
 
 @dataclass
@@ -78,56 +83,12 @@ class CloudAI100ExecInfoNew:
         \nTotal (E2E) inference time is= {round(self.perf_metrics.total_time, 2)} sec"
 
 
-io_files = []
-
-
-def write_io_files(
-    inputs: Dict[str, np.ndarray],
-    outputs: Dict[str, np.ndarray],
-    write_io_dir: str,
-    write_io_subdir: str,
-    write_io_name: str,
-    include_dims: bool = False,
-    reset: bool = False,
-):
-    global io_files
-    if reset:
-        io_files = []
-    io = []
-    os.makedirs(f"{write_io_dir}/{write_io_subdir}", exist_ok=True)
-    for iname, i_array in inputs.items():
-        i_array.tofile(f"{write_io_dir}/{write_io_subdir}/{iname}.raw")
-        i_spec = {
-            "path": f"{write_io_subdir}/{iname}.raw",
-            "io-direction": "in",
-            "elem-size": i_array.itemsize,
-            "map-to": iname,
-        }
-        if include_dims:
-            i_spec["dims"] = i_array.shape
-        io.append(i_spec)
-    for o_name, o_array in outputs.items():
-        o_array.tofile(f"{write_io_dir}/{write_io_subdir}/{o_name}.raw")
-        o_spec = {
-            "path": f"{write_io_subdir}/{o_name}.raw",
-            "io-direction": "out",
-            "elem-size": o_array.itemsize,
-            "map-to": o_name,
-        }
-        if include_dims or o_name.endswith("_RetainedState"):
-            o_spec["dims"] = o_array.shape
-        io.append(o_spec)
-    io_files.append(io)
-    with open(f"{write_io_dir}/{write_io_name}.json", "w") as fp:
-        json.dump({"IO-files": io_files}, fp, indent=True)
-
-
 def latency_stats_bertstyle(
     model_name: str,
     qpc_path: str,
     seq_len: int,
     prompt: str,
-    device_id: Optional[List[int]] = None,
+    device_ids: Optional[List[int]] = None,
 ):
     """
     Function to execute Bertstyle ONNX model on Cloud AI 100.
@@ -137,9 +98,9 @@ def latency_stats_bertstyle(
         :qpc_path (str): Path to save generated binary file after compilation.
         :seq_len (int): Sequence length.
         :prompt (str): Sample prompt for the model text generation.
-        :device_id (List[int]): Device Ids to be used for compilation. If devices > 1, it enables multiple card setup.
+        :device_ids (List[int]): Device Ids to be used for compilation. If devices > 1, it enables multiple card setup.
     """
-    session = QAICInferenceSession(qpc_path, device_id)
+    session = QAICInferenceSession(qpc_path, device_ids)
     tokenizer = transformers.AutoTokenizer.from_pretrained(model_name, padding_side="left")
     padding_check_and_fix(tokenizer)  # Check and fix tokenizer viability
     inputs = tokenizer(prompt, return_tensors="np", max_length=seq_len, padding="max_length")
@@ -167,7 +128,7 @@ def latency_stats_bertstyle(
     print(round((cur_len - init_len) / (end - start), 2), "tok/s")
 
 
-def get_compilation_dims(qpc_path: str) -> Tuple[int, int, Optional[int]]:
+def get_compilation_dims(qpc_path: str) -> Tuple[int, int, Optional[int], Optional[int]]:
     """
     Function to fetch compilation dimensions from specializations.json.
     Uses qpc path to compute path to specializations.json.
@@ -195,7 +156,9 @@ def get_compilation_dims(qpc_path: str) -> Tuple[int, int, Optional[int]]:
     compilation_ctx_len = int(spec["ctx_len"])
     if compilation_fbs := spec.get("full_batch_size", None):
         compilation_fbs = int(compilation_fbs)
-    return compilation_batch_size, compilation_ctx_len, compilation_fbs
+    if compilation_num_kv_blocks := spec.get("num_kv_blocks", None):
+        compilation_num_kv_blocks = int(compilation_num_kv_blocks)
+    return compilation_batch_size, compilation_ctx_len, compilation_fbs, compilation_num_kv_blocks
 
 
 def get_input_prompts(prompt: str, prompts_txt_file_path: str) -> List[str]:
@@ -319,13 +282,12 @@ def cloud_ai_100_exec_kv(
     qpc_path: str,
     prompt: Optional[str] = None,
     prompts_txt_file_path: Optional[str] = None,
-    device_id: Optional[List[int]] = None,
+    device_ids: Optional[List[int]] = None,
     generation_len: Optional[int] = None,
     comp_ctx_lengths_prefill: Optional[List[int]] = None,
     comp_ctx_lengths_decode: Optional[List[int]] = None,
     enable_debug_logs: bool = False,
     stream: bool = True,
-    write_io_dir: Optional[str] = None,
     automation=False,
     iteration: int = 1,
     prompt_to_lora_id_mapping: Optional[List[int]] = None,
@@ -334,6 +296,9 @@ def cloud_ai_100_exec_kv(
     return_pdfs: bool = False,
     include_guided_decoding: bool = False,
     sampling_params: Optional[Dict[str, Any]] = None,
+    profiling_type: str | None = None,
+    profiling_output_dir: Path | str | None = None,
+    dump_inputs_path: Path | str | bool | None = None,
 ):
     """
     This method generates output until ``eos`` or ``generation_len`` by executing the compiled ``qpc`` on ``Cloud AI 100`` Hardware cards.
@@ -348,10 +313,9 @@ def cloud_ai_100_exec_kv(
         :prompt (str): Sample prompt for the model text generation. ``Defaults to None``.
         :prompts_txt_file_path (str): Path of the prompt text file. ``Defaults to None``.
         :generation_len (int): Maximum context length for the model during compilation. ``Defaults to None``.
-        :device_id (List[int]): Device IDs to be used for execution. If ``len(device_id) > 1``, it enables multiple card setup. If ``None``, auto-device-picker will be used. ``Defaults to None``.
+        :device_ids (List[int]): Device IDs to be used for execution. If ``len(device_ids) > 1``, it enables multiple card setup. If ``None``, auto-device-picker will be used. ``Defaults to None``.
         :enable_debug_logs (bool): If True, it enables debugging logs. ``Defaults to False``.
         :stream (bool): If True, enable streamer, which returns tokens one by one as the model generates them. ``Defaults to True``.
-        :Write_io_dir (str): Path to write the input and output files. ``Defaults to None``.
         :automation (bool): If true, it prints input, output, and performance stats. ``Defaults to False``.
         :iteration (int): Number of iterations to run the inference. ``Defaults to 1``.
         :prompt_to_lora_id_mapping (List[int]): Mapping to associate prompts with their respective LoRA adapter.
@@ -366,6 +330,11 @@ def cloud_ai_100_exec_kv(
         The dictionary should contain the following keys:
         `repetition_penalties`, `presence_penalties`, `temperatures`, `top_ks`, `top_ps`,
         `min_ps`, and `random_numbers`. Each value should be a numpy array of shape (batch_size, 1).
+        :profiling_type (str, default=None): One of "latency", "trace", "raw_device_stats", "stats". Enables
+        runtime device profiling capture (via `QAICInferenceSession`'s profiling API) for this call.
+        :profiling_output_dir (Union[Path, str], default=None): Directory to write the profiling report to.
+        :dump_inputs_path (Union[Path, str, bool], default=None): Dump every qaic-runner invocation under this
+        directory. If omitted, the QEFFICIENT_DUMP_INPUTS environment variable can be used instead.
 
     Returns:
         :CloudAI100ExecInfo: Object holding execution output and performance details.
@@ -377,10 +346,10 @@ def cloud_ai_100_exec_kv(
         base_path, onnx_model_path = QEfficient.export(model_name="gpt2")
         qpc_path = QEfficient.compile(onnx_path=onnx_model_path, qpc_path=os.path.join(base_path, "qpc"), num_cores=14, device_group=[0])
         tokenizer = transformers.AutoTokenizer.from_pretrained("gpt2")
-        exec_info = QEfficient.cloud_ai_100_exec_kv(tokenizer=tokenizer, qpc_path=qpc_path, prompt="Hi there!!", device_id=[0])
+        exec_info = QEfficient.cloud_ai_100_exec_kv(tokenizer=tokenizer, qpc_path=qpc_path, prompt="Hi there!!", device_ids=[0])
 
     """
-    batch_size, ctx_len, full_batch_size = get_compilation_dims(qpc_path)
+    batch_size, ctx_len, full_batch_size, num_kv_blocks = get_compilation_dims(qpc_path)
     prompt: List[str] = get_input_prompts(prompt, prompts_txt_file_path)
     prompt = fix_prompts(prompt, batch_size, full_batch_size)
     if prompt_to_lora_id_mapping is not None:
@@ -390,21 +359,24 @@ def cloud_ai_100_exec_kv(
     generate_text = TextGeneration(
         tokenizer=tokenizer,
         qpc_path=qpc_path,
-        device_id=device_id,
+        device_ids=device_ids,
         ctx_len=ctx_len,
         comp_ctx_lengths_prefill=comp_ctx_lengths_prefill,
         comp_ctx_lengths_decode=comp_ctx_lengths_decode,
         enable_debug_logs=enable_debug_logs,
-        write_io_dir=write_io_dir,
         full_batch_size=full_batch_size,
+        num_kv_blocks=num_kv_blocks,
         is_tlm=is_tlm,
         include_sampler=include_sampler,
         return_pdfs=return_pdfs,
         include_guided_decoding=include_guided_decoding,
         sampling_params=sampling_params,
+        profiling_type=profiling_type,
+        profiling_output_dir=profiling_output_dir,
+        dump_inputs_path=dump_inputs_path,
     )
 
-    for _ in range(0, int(iteration)):
+    for _ in range(int(iteration)):
         if full_batch_size is None:
             exec_info = [
                 generate_text.generate(prompt[i : i + batch_size], generation_len, stream, prompt_to_lora_id_mapping)
@@ -440,23 +412,27 @@ class QEffTextGenerationBase:
         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
         qpc_path: str,
         full_batch_size: Optional[int] = None,
+        num_kv_blocks: Optional[int] = None,
         ctx_len: Optional[int] = None,
         comp_ctx_lengths_prefill: Optional[List[int]] = None,
         comp_ctx_lengths_decode: Optional[List[int]] = None,
-        device_id: Optional[List[int]] = None,
+        device_ids: Optional[List[int]] = None,
         enable_debug_logs: bool = False,
-        write_io_dir: Optional[str] = None,
         is_tlm: Optional[int] = None,
         include_sampler: bool = False,
         return_pdfs: bool = False,
         include_guided_decoding: bool = False,
         sampling_params: Optional[Dict[str, Any]] = None,
         activate: bool = True,
+        profiling_type: str | None = None,
+        profiling_output_dir: Path | str | None = None,
+        dump_inputs_path: Path | str | bool | None = None,
+        dump_component_name: str | None = None,
+        enable_full_batch_prefill: bool = False,
     ) -> None:
         self._ctx_len = ctx_len
         self.comp_ctx_lengths_prefill = comp_ctx_lengths_prefill
         self.comp_ctx_lengths_decode = comp_ctx_lengths_decode
-        self._write_io_dir = write_io_dir
         self.is_tlm = is_tlm
         self.return_pdfs = return_pdfs
         self.include_guided_decoding = include_guided_decoding
@@ -465,7 +441,14 @@ class QEffTextGenerationBase:
 
         # Load QPC
         self._session = QAICInferenceSession(
-            qpc_path, device_id, activate=activate, enable_debug_logs=enable_debug_logs
+            qpc_path,
+            device_ids,
+            activate=activate,
+            enable_debug_logs=enable_debug_logs,
+            profiling_type=profiling_type,
+            profiling_output_dir=profiling_output_dir,
+            dump_inputs_path=dump_inputs_path,
+            dump_component_name=dump_component_name or "text",
         )
 
         # Validate sampler inputs for On-Device Sampling
@@ -479,9 +462,14 @@ class QEffTextGenerationBase:
         self._vocab_size = self._fetch_vocab_size()  # Fetch Vocab size
         self.batch_size, self._prefill_seq_len = self._fetch_batch_size_prefill_seq_len()
         self._decode_seq_len = self._fetch_decode_seq_len()
+        self._position_ids_rank = self._fetch_position_ids_rank()
+        self._position_ids_num_sections = self._fetch_position_ids_num_sections()
         self.full_batch_size = (
             full_batch_size if full_batch_size else self._fetch_full_batch_size()
         )  # Check and fetch full batch size if CB is enabled
+        self.num_kv_blocks = num_kv_blocks
+        self.kv_block_size = -(-self._ctx_len // self.num_kv_blocks) if num_kv_blocks else 1
+        self.enable_full_batch_prefill = enable_full_batch_prefill
 
         # Initialize the storage variables.
         self.batch_index = None
@@ -500,24 +488,20 @@ class QEffTextGenerationBase:
         self._set_tokenizer_params()  # set tokenizer params
         # Skip inputs/outputs
         self._session.skip_buffers(
-            [x for x in self._session.input_names + self._session.output_names if x.startswith("past_")]
+            [x for x in self._session.input_names + self._session.output_names if is_retained_state_name(x)]
         )
-        self._session.skip_buffers(
-            [x for x in self._session.input_names + self._session.output_names if x.startswith("compressed_")]
-        )
-        self._session.skip_buffers(
-            [x for x in self._session.input_names + self._session.output_names if x.startswith("k_pe")]
-        )
+
+    def profiling_context(self):
+        """Context manager bracketing a block of `run()` calls with start/stop profiling, or a no-op if profiling is disabled."""
+        if self._session.profiling_handle is not None:
+            return self._session.profile()
+        return nullcontext()
 
     def _set_tokenizer_params(self):
         """
         Sets the tokenizer parameters for the model.
         """
-        if self.tokenizer.padding_side != "right":
-            logger.warning("Please use padding_side='right' while initializing the tokenizer")
-            self.tokenizer.padding_side = "right"
-        if self.tokenizer.pad_token_id is None:
-            self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
+        prepare_tokenizer(self.tokenizer)
 
     def _fetch_full_batch_size(
         self,
@@ -597,6 +581,79 @@ class QEffTextGenerationBase:
 
         return self._session.bindings[self._session.binding_index_map[key]].dims[2]
 
+    def _fetch_position_ids_shape(self) -> Optional[List[int]]:
+        if "position_ids" not in self._session.binding_index_map:
+            return None
+        position_ids_index = self._session.binding_index_map["position_ids"]
+        if self._session.allowed_shapes:
+            return self._session.allowed_shapes[0][position_ids_index][1]
+        return list(self._session.bindings[position_ids_index].dims)
+
+    def _fetch_position_ids_rank(self) -> int:
+        position_ids_shape = self._fetch_position_ids_shape()
+        return len(position_ids_shape) if position_ids_shape is not None else 2
+
+    def _fetch_position_ids_num_sections(self) -> int:
+        position_ids_shape = self._fetch_position_ids_shape()
+        if position_ids_shape is None or len(position_ids_shape) < 3:
+            return 1
+        return position_ids_shape[0]
+
+    def _decode_input_seq_len(self) -> int:
+        if self._position_ids_rank == 3 and self._decode_seq_len is None:
+            return self._prefill_seq_len
+        return self._decode_seq_len or self.decode_input_ids.shape[-1]
+
+    def _format_input_ids_for_session(self, input_ids: np.ndarray) -> np.ndarray:
+        expected_seq_len = self._decode_input_seq_len()
+        if input_ids.shape[-1] == expected_seq_len:
+            return input_ids
+        if input_ids.shape[-1] > expected_seq_len:
+            raise ValueError(f"input_ids shape {input_ids.shape} exceeds QPC sequence length {expected_seq_len}.")
+        padded = np.full(
+            (input_ids.shape[0], expected_seq_len),
+            self.tokenizer.pad_token_id,
+            dtype=input_ids.dtype,
+        )
+        padded[:, : input_ids.shape[-1]] = input_ids
+        return padded
+
+    @staticmethod
+    def _pad_position_ids(position_ids: np.ndarray, expected_seq_len: int) -> np.ndarray:
+        if position_ids.shape[-1] == expected_seq_len:
+            return position_ids
+        if position_ids.shape[-1] > expected_seq_len:
+            raise ValueError(f"position_ids shape {position_ids.shape} exceeds QPC sequence length {expected_seq_len}.")
+        padded_shape = (*position_ids.shape[:-1], expected_seq_len)
+        padded = np.full(padded_shape, -1, dtype=position_ids.dtype)
+        padded[..., : position_ids.shape[-1]] = position_ids
+        return padded
+
+    def _format_position_ids_for_session(
+        self, position_ids: np.ndarray, expected_seq_len: Optional[int] = None
+    ) -> np.ndarray:
+        if expected_seq_len is not None:
+            position_ids = self._pad_position_ids(position_ids, expected_seq_len)
+        if self._position_ids_rank != 3:
+            return position_ids
+        if position_ids.ndim == 3:
+            return position_ids
+        if position_ids.ndim != 2:
+            raise ValueError(f"Expected 2-D or 3-D position_ids for QPC input, got shape {position_ids.shape}.")
+        return np.repeat(position_ids[None, :, :], self._position_ids_num_sections, axis=0)
+
+    @staticmethod
+    def _advance_position_ids(position_ids: np.ndarray, decode_batch_id=None) -> None:
+        if decode_batch_id is None:
+            np.add(position_ids, 1, out=position_ids, where=position_ids >= 0)
+            return
+        position_ids_index = int(np.asarray(decode_batch_id).reshape(-1)[0])
+        if position_ids.ndim == 3:
+            target = position_ids[:, position_ids_index, :]
+        else:
+            target = position_ids[position_ids_index, :]
+        np.add(target, 1, out=target, where=target >= 0)
+
     def _fetch_generation_len(self, generation_len, max_gen_len):
         """
         Fetches the generation length for the model.
@@ -630,6 +687,11 @@ class QEffTextGenerationBase:
         """
         batch_size = self.full_batch_size if self.full_batch_size is not None else self.batch_size
         decode_inputs = {}
+        if self.num_kv_blocks:
+            decode_inputs["block_table"] = np.arange(batch_size * self.num_kv_blocks, dtype=np.int64).reshape(
+                batch_size, self.num_kv_blocks
+            )
+            decode_inputs["slot_id"] = (self.decode_pos_ids % self.kv_block_size).reshape(batch_size)
         if self.is_tlm:
             position_ids = np.full((batch_size, self._decode_seq_len), -1, dtype=np.int64)
             position_ids[:, -1] = self.decode_pos_ids.flatten()
@@ -641,6 +703,10 @@ class QEffTextGenerationBase:
         else:
             decode_inputs["input_ids"] = self.decode_input_ids
             decode_inputs["position_ids"] = self.decode_pos_ids
+        decode_inputs["input_ids"] = self._format_input_ids_for_session(decode_inputs["input_ids"])
+        decode_inputs["position_ids"] = self._format_position_ids_for_session(
+            decode_inputs["position_ids"], expected_seq_len=self._decode_input_seq_len()
+        )
         if self.batch_index is not None:
             decode_inputs["batch_index"] = self.batch_index
         if self.include_sampler:
@@ -725,11 +791,71 @@ class QEffTextGenerationBase:
         next_token_id = self._fetch_next_token_id(outputs)
 
         # Store the generated values.
-        self.decode_input_ids[decode_batch_id or slice(None)] = next_token_id
-        self.decode_pos_ids[decode_batch_id or slice(None)] = position_ids
-        self.generated_ids[decode_batch_id or slice(None), 0] = next_token_id.squeeze(1)
-        self.generation_len[decode_batch_id or slice(None)] = generation_len
+        decode_batch = decode_batch_id if decode_batch_id is not None else slice(None)
+        self.decode_input_ids[decode_batch] = next_token_id
+        self.decode_pos_ids[decode_batch] = position_ids
+        self.generated_ids[decode_batch, 0] = next_token_id.squeeze()
+        self.generation_len[decode_batch] = generation_len
         return next_token_id
+
+    def _runtime_schedule_position_batch_axis(
+        self, position_ids: np.ndarray, decode_inputs: Dict[str, np.ndarray]
+    ) -> int:
+        input_ids = np.asarray(decode_inputs.get("input_ids", []))
+        if input_ids.ndim and position_ids.ndim >= input_ids.ndim:
+            input_shape = tuple(input_ids.shape)
+            if tuple(position_ids.shape[-input_ids.ndim :]) == input_shape:
+                return position_ids.ndim - input_ids.ndim
+
+        matching_axes = [axis for axis, axis_size in enumerate(position_ids.shape) if axis_size == self.full_batch_size]
+        if len(matching_axes) == 1:
+            return matching_axes[0]
+        if position_ids.ndim and position_ids.shape[0] == self.full_batch_size:
+            return 0
+        if matching_axes:
+            return matching_axes[0]
+        return 0
+
+    def _runtime_schedule_position_ids(self, decode_inputs: Dict[str, np.ndarray]) -> List[Any]:
+        position_ids = np.asarray(decode_inputs["position_ids"])
+        if position_ids.ndim == 0:
+            return [position_ids.item()] * self.full_batch_size
+
+        batch_axis = self._runtime_schedule_position_batch_axis(position_ids, decode_inputs)
+        slot_major_position_ids = np.moveaxis(position_ids, batch_axis, 0)
+        schedule_position_ids = []
+        for slot_position_ids in slot_major_position_ids[: self.full_batch_size]:
+            slot_position_ids = np.asarray(slot_position_ids)
+            if slot_position_ids.ndim:
+                slot_position_ids = slot_position_ids[..., -1]
+            if slot_position_ids.ndim == 0:
+                schedule_position_ids.append(slot_position_ids.item())
+            else:
+                schedule_position_ids.append(slot_position_ids.tolist())
+        return schedule_position_ids
+
+    def _runtime_schedule_position_id_for_slot(self, decode_inputs: Dict[str, np.ndarray], decode_batch_id: int) -> Any:
+        position_ids = self._runtime_schedule_position_ids(decode_inputs)
+        if decode_batch_id >= len(position_ids):
+            return None
+        return position_ids[decode_batch_id]
+
+    def _record_runtime_schedule_event(self, event: Dict[str, Any]) -> None:
+        input_dumper = getattr(self._session, "input_dumper", None)
+        if input_dumper is not None:
+            input_dumper.record_schedule_event(event)
+
+    def _session_run_with_context(self, inputs: Dict[str, np.ndarray], **context):
+        invocation_context = getattr(self._session, "invocation_context", None)
+        if invocation_context is None:
+            return self._session.run(inputs)
+        with invocation_context(**context):
+            return self._session.run(inputs)
+
+    @staticmethod
+    def _prompt_descriptor(prompt) -> Dict[str, Any]:
+        prompt_count = len(prompt) if isinstance(prompt, list) else 1
+        return {"prompt_count": prompt_count}
 
     def run_prefill_for_all_inputs(self, prompt_queue, generation_len):
         """
@@ -742,15 +868,68 @@ class QEffTextGenerationBase:
             generation_len (int): The generation length.
 
         """
+        if self._uses_full_batch_prefill():
+            prompts = [prompt_queue.popleft() for _ in range(self.full_batch_size)]
+            block_table = self.block_table if self.num_kv_blocks else None
+
+            outputs, position_ids, generation_len = self.run_prefill(
+                prompts,
+                generation_len,
+                prefill_logit_bs=self.full_batch_size,
+                decode_batch_id=np.arange(self.full_batch_size, dtype=np.int64).reshape(-1, 1),
+                block_table=block_table,
+            )
+
+            _ = self.update_decode_input(outputs, position_ids, generation_len)
+            return
+
         for decode_batch_id in range(self.full_batch_size):
             next_prompt = prompt_queue.popleft()
+            self._record_runtime_schedule_event(
+                {
+                    "type": "prompt_arrival",
+                    "phase": "initial_prefill",
+                    "logical_prompt_index": decode_batch_id,
+                    "slot": decode_batch_id,
+                    "queue_depth_after_pop": len(prompt_queue),
+                    **self._prompt_descriptor(next_prompt),
+                }
+            )
+            block_table = self.block_table[decode_batch_id].reshape(1, -1) if self.num_kv_blocks else None
 
             # run prefill for num_chunks
             outputs, position_ids, generation_len = self.run_prefill(
-                next_prompt, generation_len, decode_batch_id=np.array(decode_batch_id, dtype=np.int64).reshape(1, 1)
+                next_prompt,
+                generation_len,
+                decode_batch_id=np.array(decode_batch_id, dtype=np.int64).reshape(1, 1),
+                block_table=block_table,
             )
 
-            _ = self.update_decode_input(outputs, position_ids, generation_len, decode_batch_id)
+            new_token_id = self.update_decode_input(outputs, position_ids, generation_len, decode_batch_id)
+            self._record_runtime_schedule_event(
+                {
+                    "type": "slot_assigned",
+                    "phase": "initial_prefill",
+                    "logical_prompt_index": decode_batch_id,
+                    "slot": decode_batch_id,
+                    "prefill_token": int(np.asarray(new_token_id).reshape(-1)[-1]),
+                    "generation_len": int(np.asarray(generation_len).reshape(-1)[-1]),
+                }
+            )
+
+    def _uses_full_batch_prefill(self):
+        if not self.enable_full_batch_prefill or self.full_batch_size is None or not self._session.allowed_shapes:
+            return False
+
+        input_ids_index = self._session.binding_index_map.get("input_ids")
+        if input_ids_index is None:
+            return False
+
+        for allowed_shape in self._session.allowed_shapes:
+            shape = allowed_shape[input_ids_index][1]
+            if len(shape) >= 2 and shape[0] == self.full_batch_size and shape[1] == self._prefill_seq_len:
+                return True
+        return False
 
     def _set_output_buffers(self, batch_size: int = 1, sequence_length: int = 1):
         """
@@ -766,10 +945,12 @@ class QEffTextGenerationBase:
             next_tokens_out_placeholder = np.zeros((batch_size, sequence_length, 1), dtype=np.int64)
             self._session.set_buffers({"next_tokens": next_tokens_out_placeholder})
         else:
-            logits_out_placeholder = np.zeros((batch_size, sequence_length, self._vocab_size), dtype=np.float32)
+            logits_binding_idx = self._session.binding_index_map["logits"]
+            logits_dtype = self._session.aic_to_np_dtype_mapping[self._session.bindings[logits_binding_idx].type]
+            logits_out_placeholder = np.zeros((batch_size, sequence_length, self._vocab_size), dtype=logits_dtype)
             self._session.set_buffers({"logits": logits_out_placeholder})
 
-    def run_prefill(self, prompt, generation_len, prefill_logit_bs=1, decode_batch_id=None):
+    def run_prefill(self, prompt, generation_len, prefill_logit_bs=1, decode_batch_id=None, block_table=None):
         """
         Runs prefill for a given prompt and generation length.
 
@@ -787,11 +968,7 @@ class QEffTextGenerationBase:
             generation_len (int): The generation length.
         """
         # Run prefill
-        inputs = self.tokenizer(prompt, return_tensors="np", padding=True)
-        position_ids = inputs["attention_mask"].sum(1, keepdims=True)
-        padded_len = inputs["input_ids"].shape[1]
-        num_chunks = -(padded_len // -self._prefill_seq_len)  # ceil divide without float
-        padded_len = num_chunks * self._prefill_seq_len  # Convert to a multiple of prompt_len
+        inputs, position_ids, num_chunks = build_prefill_inputs(self.tokenizer, prompt, self._prefill_seq_len)
 
         # Initialize variables specific to request
         # Calculate the max generation length.
@@ -801,9 +978,9 @@ class QEffTextGenerationBase:
         # Set the prefill output buffers
         self._set_output_buffers(batch_size=prefill_logit_bs, sequence_length=1)
 
-        inputs = self.tokenizer(prompt, return_tensors="np", padding="max_length", max_length=padded_len)
-        inputs["position_ids"] = np.where(inputs.pop("attention_mask"), np.arange(padded_len), -1)
-        inputs.pop("token_type_ids", None)
+        if block_table is not None:
+            inputs["block_table"] = block_table
+            inputs["slot_id"] = np.zeros((prefill_logit_bs), dtype=np.int64)
 
         if decode_batch_id is not None:
             inputs["batch_index"] = decode_batch_id
@@ -829,7 +1006,7 @@ class QEffTextGenerationBase:
 
         if self.comp_ctx_lengths_prefill is not None:
             self.list_of_comp_ctx_lengths_prefill = [
-                np.zeros(length, dtype=np.int8) for length in self.comp_ctx_lengths_prefill
+                np.zeros(length, dtype=np.int64) for length in self.comp_ctx_lengths_prefill
             ]
             prefill_ccl_id = 0
             inputs["comp_ctx_lengths"] = self.list_of_comp_ctx_lengths_prefill[prefill_ccl_id]
@@ -840,20 +1017,29 @@ class QEffTextGenerationBase:
                     prefill_ccl_id = min(prefill_ccl_id + 1, len(self.comp_ctx_lengths_prefill) - 1)
                     inputs["comp_ctx_lengths"] = self.list_of_comp_ctx_lengths_prefill[prefill_ccl_id]
 
-            chunk_inputs = inputs.copy()
-            chunk_inputs["input_ids"] = inputs["input_ids"][
-                :, i * self._prefill_seq_len : (i + 1) * self._prefill_seq_len
-            ]
-            chunk_inputs["position_ids"] = inputs["position_ids"][
-                :, i * self._prefill_seq_len : (i + 1) * self._prefill_seq_len
-            ]
+            chunk_inputs = slice_prefill_inputs(inputs, i, self._prefill_seq_len)
+            chunk_inputs["position_ids"] = self._format_position_ids_for_session(
+                chunk_inputs["position_ids"], expected_seq_len=self._prefill_seq_len
+            )
+            if block_table is not None:
+                chunk_start_position_id = i * self._prefill_seq_len
+                chunk_inputs["slot_id"] = np.full(
+                    (prefill_logit_bs,), chunk_start_position_id % self.kv_block_size, dtype=np.int64
+                )
             if self.include_sampler:
                 chunk_inputs["last_accepted_output_tokens"] = chunk_inputs["input_ids"]
 
-            outputs = self._session.run(chunk_inputs)
+            outputs = self._session_run_with_context(
+                chunk_inputs,
+                phase="prefill",
+                prefill_chunk=i,
+                prefill_chunks=num_chunks,
+                slot=int(np.asarray(decode_batch_id).reshape(-1)[0]) if decode_batch_id is not None else None,
+                logical_invocation="prefill_chunk",
+                is_prefill=True,
+                is_decode=False,
+            )
 
-            if self._write_io_dir is not None:
-                write_io_files(inputs, outputs, self._write_io_dir, "prefill", "aic_batch_io", True, False)
         return (
             outputs,
             position_ids,
@@ -862,7 +1048,7 @@ class QEffTextGenerationBase:
 
     def initialize_ccl(self, decode_inputs):
         self.list_of_comp_ctx_lengths_decode = [
-            np.zeros(length, dtype=np.int8) for length in self.comp_ctx_lengths_decode
+            np.zeros(length, dtype=np.int64) for length in self.comp_ctx_lengths_decode
         ]
         max_ccl_id = len(self.comp_ctx_lengths_decode) - 1
         max_position_id = np.max(decode_inputs["position_ids"])
@@ -910,19 +1096,60 @@ class QEffTextGenerationBase:
             ccl_id, max_ccl_id = self.initialize_ccl(decode_inputs)
             decode_inputs["comp_ctx_lengths"] = self.list_of_comp_ctx_lengths_decode[ccl_id]
 
+        decode_step = 0
         while prompt_queue or current_decode_ongoing.any():
-            outputs = self._session.run(decode_inputs)
+            active_slots = [int(slot) for slot in np.where(current_decode_ongoing.reshape(-1))[0]]
+            self._record_runtime_schedule_event(
+                {
+                    "type": "decode_invocation",
+                    "decode_step": decode_step,
+                    "active_slots": active_slots,
+                    "queue_depth_before": len(prompt_queue),
+                    "slot_to_logical_prompt": {int(slot): int(prompt_id) for slot, prompt_id in batch_id_map.items()},
+                    "decode_input_ids": np.asarray(decode_inputs["input_ids"]).reshape(self.full_batch_size, -1)[:, -1],
+                    "decode_position_ids": self._runtime_schedule_position_ids(decode_inputs),
+                }
+            )
+            outputs = self._session_run_with_context(
+                decode_inputs,
+                phase="decode",
+                decode_step=decode_step,
+                active_slots=active_slots,
+                queue_depth_before=len(prompt_queue),
+                logical_invocation="continuous_batching_decode",
+                is_prefill=False,
+                is_decode=True,
+            )
 
             # Prepare inputs for next iteration
             next_token_id = self._fetch_next_token_id(outputs)
 
             for decode_batch_id in range(self.full_batch_size):
-                if (
-                    next_token_id[decode_batch_id, -1] == self.tokenizer.eos_token_id
-                    or generated_id_current_index[decode_batch_id] >= self.generation_len[decode_batch_id]
-                ):
+                slot_token_id = int(next_token_id[decode_batch_id, -1])
+                generation_index = int(np.asarray(generated_id_current_index[decode_batch_id]).reshape(-1)[0])
+                reached_eos = slot_token_id == self.tokenizer.eos_token_id
+                reached_generation_len = bool(
+                    np.asarray(
+                        generated_id_current_index[decode_batch_id] >= self.generation_len[decode_batch_id]
+                    ).reshape(-1)[0]
+                )
+                if reached_eos or reached_generation_len:
+                    self._record_runtime_schedule_event(
+                        {
+                            "type": "slot_completed",
+                            "decode_step": decode_step,
+                            "slot": decode_batch_id,
+                            "logical_prompt_index": int(batch_id_map[decode_batch_id]),
+                            "token": slot_token_id,
+                            "generation_index": generation_index,
+                            "reason": "eos" if reached_eos else "generation_len",
+                            "terminal_decode": not prompt_queue,
+                        }
+                    )
                     if prompt_queue:
                         start = perf_counter()
+                        replacement_prompt_index = max(batch_id_map.values()) + 1
+                        queue_depth_before_pop = len(prompt_queue)
                         # run prefill for next prompt input.
                         outputs, position_ids, generation_len = self.run_prefill(
                             prompt_queue.popleft(),
@@ -932,9 +1159,22 @@ class QEffTextGenerationBase:
 
                         new_token_id = self.update_decode_input(outputs, position_ids, generation_len, decode_batch_id)
 
-                        batch_id_map[decode_batch_id] = max(batch_id_map.values()) + 1
-                        self.generated_ids[batch_id_map[decode_batch_id], 0] = new_token_id.squeeze(1)
+                        batch_id_map[decode_batch_id] = replacement_prompt_index
+                        self.generated_ids[batch_id_map[decode_batch_id], 0] = new_token_id.squeeze()
                         generated_id_current_index[decode_batch_id] = 1
+                        self._record_runtime_schedule_event(
+                            {
+                                "type": "replacement_prefill",
+                                "decode_step": decode_step,
+                                "slot": decode_batch_id,
+                                "logical_prompt_index": int(batch_id_map[decode_batch_id]),
+                                "queue_depth_before_pop": queue_depth_before_pop,
+                                "queue_depth_after_pop": len(prompt_queue),
+                                "prefill_token": int(np.asarray(new_token_id).reshape(-1)[-1]),
+                                "generation_len": int(np.asarray(generation_len).reshape(-1)[-1]),
+                                "trigger": "eos" if reached_eos else "generation_len",
+                            }
+                        )
 
                         self._set_output_buffers(
                             batch_size=self.full_batch_size,
@@ -963,10 +1203,22 @@ class QEffTextGenerationBase:
 
                     else:
                         current_decode_ongoing[decode_batch_id] = False
+                        self._record_runtime_schedule_event(
+                            {
+                                "type": "slot_released",
+                                "decode_step": decode_step,
+                                "slot": decode_batch_id,
+                                "logical_prompt_index": int(batch_id_map[decode_batch_id]),
+                                "reason": "eos" if reached_eos else "generation_len",
+                            }
+                        )
                 else:
                     # If the generated sequence is valid and within generation len prepare for next decode
                     decode_inputs["input_ids"][decode_batch_id, -1] = next_token_id[decode_batch_id, -1]
-                    decode_inputs["position_ids"][decode_batch_id][..., -1] += 1
+                    self._advance_position_ids(decode_inputs["position_ids"], decode_batch_id)
+                    if self.num_kv_blocks:
+                        decode_inputs["slot_id"][decode_batch_id] += 1
+                        decode_inputs["slot_id"][decode_batch_id] %= self.kv_block_size
                     self.generated_ids[batch_id_map[decode_batch_id], generated_id_current_index[decode_batch_id]] = (
                         next_token_id[decode_batch_id, -1]
                     )
@@ -983,6 +1235,21 @@ class QEffTextGenerationBase:
                             decode_inputs["comp_ctx_lengths"] = self.list_of_comp_ctx_lengths_decode[ccl_id]
 
                     generated_id_current_index[decode_batch_id] += 1
+                    self._record_runtime_schedule_event(
+                        {
+                            "type": "slot_advanced",
+                            "decode_step": decode_step,
+                            "slot": decode_batch_id,
+                            "logical_prompt_index": int(batch_id_map[decode_batch_id]),
+                            "token": slot_token_id,
+                            "generation_index": generation_index,
+                            "next_position_id": self._runtime_schedule_position_id_for_slot(
+                                decode_inputs, decode_batch_id
+                            ),
+                        }
+                    )
+
+            decode_step += 1
 
         return decode_pause_time
 
@@ -1002,8 +1269,10 @@ class QEffTextGenerationBase:
             num_token (int): The number of tokens processed in the decoding process.
         """
         if self.is_tlm:
+            logits_binding_idx = self._session.binding_index_map["logits"]
+            logits_dtype = self._session.aic_to_np_dtype_mapping[self._session.bindings[logits_binding_idx].type]
             logits_out_placeholder = np.zeros(
-                (self.batch_size, self._decode_seq_len, self._vocab_size), dtype=np.float32
+                (self.batch_size, self._decode_seq_len, self._vocab_size), dtype=logits_dtype
             )
             self._session.set_buffers({"logits": logits_out_placeholder})
         finished_sequences = decode_inputs["input_ids"] == self.tokenizer.eos_token_id
@@ -1022,18 +1291,25 @@ class QEffTextGenerationBase:
 
             if streamer:
                 streamer.put(decode_inputs["input_ids"][0])
-            outputs = self._session.run(decode_inputs)
-
-            if self._write_io_dir is not None:
-                write_io_files(decode_inputs, outputs, self._write_io_dir, "decode", "aic_batch_io", True, False)
-                self._write_io_dir = None
+            outputs = self._session_run_with_context(
+                decode_inputs,
+                phase="decode",
+                decode_step=num_token,
+                logical_invocation="decode",
+                is_prefill=False,
+                is_decode=True,
+            )
 
             # Prepare inputs for next iteration
-            decode_inputs["input_ids"] = self._fetch_next_token_id(outputs)
-            decode_inputs["position_ids"][:, -1] += 1
+            next_token_id = self._fetch_next_token_id(outputs)
+            decode_inputs["input_ids"] = self._format_input_ids_for_session(next_token_id)
+            self._advance_position_ids(decode_inputs["position_ids"])
+            if self.num_kv_blocks:
+                decode_inputs["slot_id"][:] += 1
+                decode_inputs["slot_id"][:] %= self.kv_block_size
             cache_index += 1
-            self.generated_ids[:, num_token] = decode_inputs["input_ids"][:, -1]
-            finished_sequences |= decode_inputs["input_ids"] == self.tokenizer.eos_token_id
+            self.generated_ids[:, num_token] = next_token_id[:, -1]
+            finished_sequences |= next_token_id == self.tokenizer.eos_token_id
             if self.include_sampler:
                 decode_inputs["last_accepted_output_tokens"] = decode_inputs["input_ids"]
 
@@ -1059,15 +1335,12 @@ class QEffTextGenerationBase:
             yield decode_inputs["input_ids"]
             outputs = self._session.run(decode_inputs)
 
-            if self._write_io_dir is not None:
-                write_io_files(decode_inputs, outputs, self._write_io_dir, "decode", "aic_batch_io", True, False)
-                self._write_io_dir = None
-
             # Prepare inputs for next iteration
-            decode_inputs["input_ids"] = outputs["logits"].argmax(2)
-            decode_inputs["position_ids"] += 1
-            self.generated_ids[:, num_token] = decode_inputs["input_ids"].squeeze(1)
-            finished_sequences |= decode_inputs["input_ids"] == self.tokenizer.eos_token_id
+            next_token_id = outputs["logits"].argmax(2)
+            decode_inputs["input_ids"] = self._format_input_ids_for_session(next_token_id)
+            self._advance_position_ids(decode_inputs["position_ids"])
+            self.generated_ids[:, num_token] = next_token_id.squeeze(1)
+            finished_sequences |= next_token_id == self.tokenizer.eos_token_id
 
             if finished_sequences.all() and not automation:
                 break
@@ -1080,35 +1353,45 @@ class TextGeneration:
         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
         qpc_path: str,
         full_batch_size: Optional[int] = None,
+        num_kv_blocks: Optional[int] = None,
         ctx_len: Optional[int] = None,
         comp_ctx_lengths_prefill: Optional[List[int]] = None,
         comp_ctx_lengths_decode: Optional[List[int]] = None,
-        device_id: Optional[List[int]] = None,
+        device_ids: Optional[List[int]] = None,
         enable_debug_logs: bool = False,
-        write_io_dir: Optional[str] = None,
         is_tlm: bool = False,
         include_sampler: bool = False,
         return_pdfs: bool = False,
         include_guided_decoding: bool = False,
         sampling_params: Optional[Dict[str, Any]] = None,
+        profiling_type: str | None = None,
+        profiling_output_dir: Path | str | None = None,
+        dump_inputs_path: Path | str | bool | None = None,
+        enable_full_batch_prefill: bool = False,
     ) -> None:
         self._qaic_model = QEffTextGenerationBase(
             tokenizer=tokenizer,
             qpc_path=qpc_path,
             full_batch_size=full_batch_size,
+            num_kv_blocks=num_kv_blocks,
             ctx_len=ctx_len,
             comp_ctx_lengths_prefill=comp_ctx_lengths_prefill,
             comp_ctx_lengths_decode=comp_ctx_lengths_decode,
-            device_id=device_id,
+            device_ids=device_ids,
             enable_debug_logs=enable_debug_logs,
-            write_io_dir=write_io_dir,
             is_tlm=is_tlm,
             include_sampler=include_sampler,
             return_pdfs=return_pdfs,
             include_guided_decoding=include_guided_decoding,
             sampling_params=sampling_params,
+            profiling_type=profiling_type,
+            profiling_output_dir=profiling_output_dir,
+            dump_inputs_path=dump_inputs_path,
+            dump_component_name="text",
+            enable_full_batch_prefill=enable_full_batch_prefill,
         )
         self._full_batch_size = self._qaic_model.full_batch_size
+        self._num_kv_blocks = self._qaic_model.num_kv_blocks
         self._tokenizer = self._qaic_model.tokenizer
         self._ctx_len = ctx_len
         self.comp_ctx_lengths_prefill = comp_ctx_lengths_prefill
@@ -1138,6 +1421,13 @@ class TextGeneration:
             self._full_batch_size if self._full_batch_size is not None else self._qaic_model.batch_size
         )
         max_gen_length = self._ctx_len if not generation_len else max(self._ctx_len, generation_len)
+        self._qaic_model.block_table = (
+            np.arange(execution_batch_size * self._num_kv_blocks, dtype=np.int64).reshape(
+                execution_batch_size, self._num_kv_blocks
+            )
+            if self._num_kv_blocks
+            else None
+        )
 
         # Create a prompt queue.
         self._prompt_queue = deque(prompt)
@@ -1302,15 +1592,17 @@ class TextGeneration:
 
         if self._full_batch_size is not None:
             logger.warning("Streamer is currently unavailable for continuous batch execution.")
-            perf_metrics, generated_texts = self._continuous_batching_execution(
-                prompt, generation_len, prompt_to_lora_id_mapping
-            )
+            with self._qaic_model.profiling_context():
+                perf_metrics, generated_texts = self._continuous_batching_execution(
+                    prompt, generation_len, prompt_to_lora_id_mapping
+                )
         else:
             if stream:
                 print("\nPrompt : " + prompt[0] + "\nCompletion :", flush=True, end="")
-            perf_metrics, generated_texts = self._regular_model_execution(
-                prompt, generation_len, stream, automation, prompt_to_lora_id_mapping
-            )
+            with self._qaic_model.profiling_context():
+                perf_metrics, generated_texts = self._regular_model_execution(
+                    prompt, generation_len, stream, automation, prompt_to_lora_id_mapping
+                )
 
         if stream:
             stream_start = 0 if self._full_batch_size else 1

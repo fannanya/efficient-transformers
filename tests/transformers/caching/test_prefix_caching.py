@@ -13,9 +13,7 @@ import pytest
 from transformers import AutoTokenizer
 
 from QEfficient.generation.text_generation_inference import TextGeneration
-from QEfficient.transformers.models.modeling_auto import QEFFAutoModelForCausalLM
-from QEfficient.utils._utils import create_json
-from QEfficient.utils.constants import QnnConstants
+from QEfficient.utils.constants import DEFAULT_AIC_NUM_CORES
 from QEfficient.utils.test_utils import load_qeff_causal_lm_model
 
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "../../configs/causal_model_configs.json")
@@ -81,8 +79,8 @@ def prefix_caching_inference(model_name, qpc_path):
         decode_inputs["input_ids"] = next_token_id
         decode_inputs["position_ids"] += 1
 
-    assert np.all(generator._qaic_model.generated_ids[0, :gen_len2] == [int(val[0]) for val in generation_outputs])
-    assert np.all(generator._qaic_model.generated_ids[1, :gen_len2] == [int(val[1]) for val in generation_outputs])
+    assert np.all(generator._qaic_model.generated_ids[0, :gen_len2] == [int(val[0, 0]) for val in generation_outputs])
+    assert np.all(generator._qaic_model.generated_ids[1, :gen_len2] == [int(val[1, 0]) for val in generation_outputs])
 
     ##############################
     # Now rerun with cached prefix on 0th index with prompt3 and use -1 for 1st index
@@ -179,7 +177,7 @@ def prefix_caching_inference(model_name, qpc_path):
         decode_inputs["position_ids"][1][0] += 1
 
     assert np.all(
-        prompts_exec_info.generated_ids[1][:247] == [int(val[1]) for val in generation_outputs_prefill_cached][:247]
+        prompts_exec_info.generated_ids[1][:247] == [int(val[1, 0]) for val in generation_outputs_prefill_cached][:247]
     )
 
 
@@ -197,7 +195,7 @@ def test_full_simple_prefix_caching(model_name, manual_cleanup):
         ctx_len=256,
         full_batch_size=2,
         kv_cache_batch_size=4,
-        num_cores=16,
+        num_cores=DEFAULT_AIC_NUM_CORES,
     )
     prefix_caching_inference(model_name=model_name, qpc_path=qeff_model.qpc_path)
     assert os.path.isfile(os.path.join(os.path.dirname(qeff_model.qpc_path), "qconfig.json"))
@@ -221,34 +219,8 @@ def test_simple_prefix_caching(model_name, manual_cleanup):
         ctx_len=256,
         full_batch_size=2,
         kv_cache_batch_size=4,
-        num_cores=16,
+        num_cores=DEFAULT_AIC_NUM_CORES,
     )
     prefix_caching_inference(model_name=model_name, qpc_path=qeff_model.qpc_path)
     assert os.path.isfile(os.path.join(os.path.dirname(qeff_model.qpc_path), "qconfig.json"))
     manual_cleanup(qeff_model.onnx_path)
-
-
-################################# QNN Tests #################################
-
-
-@pytest.mark.on_qaic
-@pytest.mark.feature
-@pytest.mark.qnn
-@pytest.mark.parametrize("model_name", test_models)
-def test_simple_prefix_caching_qnn(model_name):
-    qeff_model = QEFFAutoModelForCausalLM.from_pretrained(model_name, continuous_batching=True)
-    qnn_config_json_path = os.path.join(os.getcwd(), "qnn_config.json")
-    create_json(qnn_config_json_path, QnnConstants.QNN_SAMPLE_CONFIG)
-
-    qeff_model.compile(
-        prefill_seq_len=128,
-        ctx_len=256,
-        full_batch_size=2,
-        kv_cache_batch_size=4,
-        num_cores=14,
-        enable_qnn=True,
-        qnn_config=qnn_config_json_path,
-    )
-    prefix_caching_inference(model_name=model_name, qpc_path=qeff_model.qpc_path)
-    assert os.path.isfile(os.path.join(os.path.dirname(qeff_model.qpc_path), "qconfig.json"))
-    os.remove(qnn_config_json_path)

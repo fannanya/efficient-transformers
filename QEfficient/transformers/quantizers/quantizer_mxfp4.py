@@ -14,7 +14,9 @@ from transformers.quantizers.quantizer_mxfp4 import Mxfp4HfQuantizer
 from transformers.utils.quantization_config import Mxfp4Config
 
 from QEfficient.transformers.quantizers.quantizer_utils import convert_moe_packed_tensors, get_keys_to_not_convert
-from QEfficient.utils.logging_utils import logger
+from QEfficient.utils.logging_utils import QEFFLogger
+
+logger = QEFFLogger.get_logger("MODEL")
 
 
 class QEffMxfp4GptOssExperts(nn.Module):
@@ -102,8 +104,8 @@ class QEffMxfp4HfQuantizer(Mxfp4HfQuantizer):
 
     def update_torch_dtype(self, torch_dtype):
         if torch_dtype not in [None, torch.float32]:
-            logger.warning(f"Requested dtype {torch_dtype} is not supported, overriding to None")
-        return None
+            logger.warning(f"Requested dtype {torch_dtype} is not supported, overriding to float32")
+        return torch.float32
 
     def update_dtype(self, dtype):
         return self.update_torch_dtype(dtype)

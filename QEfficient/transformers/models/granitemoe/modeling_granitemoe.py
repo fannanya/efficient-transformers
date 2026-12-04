@@ -5,6 +5,7 @@
 #
 # -----------------------------------------------------------------------------
 
+from functools import partial
 from typing import List, Optional, Tuple, Type, Union
 
 import torch
@@ -16,12 +17,12 @@ from transformers.models.granitemoe.modeling_granitemoe import (
     GraniteMoeAttention,
     GraniteMoeConfig,
     GraniteMoeDecoderLayer,
+    GraniteMoeExperts,
     GraniteMoeForCausalLM,
     GraniteMoeModel,
     GraniteMoeMoE,
-    GraniteMoeParallelExperts,
     GraniteMoeRotaryEmbedding,
-    GraniteMoeTopKGating,
+    GraniteMoeTopKRouter,
     repeat_kv,
     rotate_half,
 )
@@ -34,6 +35,15 @@ from QEfficient.blocking.attention_blocking import (
 )
 from QEfficient.transformers.cache_utils import QEffDynamicCache
 from QEfficient.transformers.modeling_attn_mask_utils import _create_causal_mask
+from QEfficient.transformers.moe import (
+    MoEFlavour,
+    MoEProfile,
+    MoEWeights,
+    QEffMoEBlockMixin,
+    build_canonical_expert_weights,
+    delete_module_attrs,
+    silu_glu_mlp,
+)
 from QEfficient.utils.constants import MIN_MASKED_ATTENTION_VALUE
 
 
@@ -52,7 +62,7 @@ class QEffGraniteMoeRotaryEmbedding(GraniteMoeRotaryEmbedding):
         super().__init__(config=config)  # Initialize nn.Module
 
         self._set_cos_sin_cache(
-            seq_len=self.original_max_seq_len, device=self.inv_freq.device, dtype=torch.get_default_dtype()
+            seq_len=self.original_max_seq_len, device=self.inv_freq.device, dtype=config.torch_dtype
         )
 
     def _set_cos_sin_cache(self, seq_len: int, device=None, dtype=None):
@@ -96,6 +106,8 @@ class QEffGraniteMoeAttention(GraniteMoeAttention):
         self,
         hidden_states: torch.Tensor,
         position_ids: Optional[torch.LongTensor] = None,
+        block_table: Optional[torch.LongTensor] = None,
+        slot_id: Optional[torch.LongTensor] = None,
         position_embeddings: Tuple[torch.Tensor, torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
@@ -107,15 +119,12 @@ class QEffGraniteMoeAttention(GraniteMoeAttention):
         cos_cached: Optional[torch.Tensor] = None,
         sin_cached: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        bsz, q_len, _ = hidden_states.size()
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
 
-        query_states = self.q_proj(hidden_states)
-        key_states = self.k_proj(hidden_states)
-        value_states = self.v_proj(hidden_states)
-
-        query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
-        key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
-        value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         query_states, key_states = qeff_apply_rotary_pos_emb(query_states, key_states, cos_cached, sin_cached)
         past_seen_tokens = past_key_values.get_seq_length(self.layer_idx) if past_key_values is not None else 0
@@ -135,10 +144,12 @@ class QEffGraniteMoeAttention(GraniteMoeAttention):
                 comp_ctx_length=comp_ctx_lengths,
                 batch_index=batch_index,
                 position_ids=position_ids,
+                block_table=block_table,
+                slot_id=slot_id,
                 past_seen_tokens=past_seen_tokens,
             )
         else:
-            key_states, value_states, _ = past_key_value_update(
+            key_states, value_states, attention_mask, _ = past_key_value_update(
                 module=self,
                 key=key_states,
                 value=value_states,
@@ -157,7 +168,7 @@ class QEffGraniteMoeAttention(GraniteMoeAttention):
                 scaling=self.scaling,
             )
 
-        attn_output = attn_output.view(bsz, q_len, -1)
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output)
 
         return attn_output, attn_weights
@@ -176,10 +187,11 @@ def eager_attention_forward(
     value_states = repeat_kv(value, module.num_key_value_groups)
 
     attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    mask_value = torch.full_like(attn_weights, MIN_MASKED_ATTENTION_VALUE, dtype=attn_weights.dtype)
+
     if attention_mask is not None:
-        attn_weights = torch.where(
-            attention_mask, torch.tensor(MIN_MASKED_ATTENTION_VALUE, dtype=module.config.torch_dtype), attn_weights
-        )
+        # Apply the attention mask
+        attn_weights = torch.where(attention_mask, mask_value, attn_weights)
 
     # upcast attention to fp32
     attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
@@ -200,6 +212,8 @@ class QEffGraniteMoeDecoderLayer(GraniteMoeDecoderLayer):
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
+        block_table: Optional[torch.LongTensor] = None,
+        slot_id: Optional[torch.LongTensor] = None,
         past_key_value: Optional[Cache] = None,
         output_attentions: Optional[bool] = False,
         use_cache: Optional[bool] = False,
@@ -244,6 +258,8 @@ class QEffGraniteMoeDecoderLayer(GraniteMoeDecoderLayer):
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
+            block_table=block_table,
+            slot_id=slot_id,
             past_key_values=past_key_value,
             output_attentions=output_attentions,
             use_cache=use_cache,
@@ -293,6 +309,8 @@ class QEffGraniteMoeModel(GraniteMoeModel):
         input_ids: torch.LongTensor = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
+        block_table: Optional[torch.LongTensor] = None,
+        slot_id: Optional[torch.LongTensor] = None,
         past_key_values: Optional[Cache] = None,
         comp_ctx_lengths: Optional[torch.LongTensor] = None,
         batch_index: Optional[torch.LongTensor] = None,
@@ -341,8 +359,8 @@ class QEffGraniteMoeModel(GraniteMoeModel):
         # decoder layers
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
-        sin = self.sin_cached[position_ids].unsqueeze(1)
-        cos = self.cos_cached[position_ids].unsqueeze(1)
+        sin = self.sin_cached[position_ids].unsqueeze(1).to(device=hidden_states.device)
+        cos = self.cos_cached[position_ids].unsqueeze(1).to(device=hidden_states.device)
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
             if output_hidden_states:
@@ -353,6 +371,8 @@ class QEffGraniteMoeModel(GraniteMoeModel):
                     hidden_states,
                     attention_mask=causal_mask,
                     position_ids=position_ids,
+                    block_table=block_table,
+                    slot_id=slot_id,
                     past_key_value=past_key_values,
                     comp_ctx_lengths=comp_ctx_lengths,
                     batch_index=batch_index,
@@ -367,6 +387,8 @@ class QEffGraniteMoeModel(GraniteMoeModel):
                     hidden_states,
                     attention_mask=causal_mask,
                     position_ids=position_ids,
+                    block_table=block_table,
+                    slot_id=slot_id,
                     past_key_value=past_key_values,
                     comp_ctx_lengths=comp_ctx_lengths,
                     output_attentions=output_attentions,
@@ -448,7 +470,7 @@ class QEffGraniteMoeModel(GraniteMoeModel):
             causal_mask *= torch.arange(target_length, device=device) > cache_position.reshape(-1, 1)
             causal_mask = causal_mask[None, None, :, :].expand(input_tensor.shape[0], 1, -1, -1)
             if attention_mask is not None:
-                causal_mask = causal_mask.clone()  # copy to contiguous memory for in-place edit
+                causal_mask = causal_mask.detach().clone()  # copy to contiguous memory for in-place edit
                 mask_length = attention_mask.shape[-1]
                 padding_mask = causal_mask[:, :, :, :mask_length] + attention_mask[:, None, None, :]
                 padding_mask = padding_mask == 0
@@ -472,7 +494,7 @@ class QEffGraniteMoeModel(GraniteMoeModel):
         return causal_mask
 
 
-class QEffGraniteMoeTopKGating(GraniteMoeTopKGating):
+class QEffGraniteMoeTopKRouter(GraniteMoeTopKRouter):
     """
     Routing scores and expert mask are computed here
     """
@@ -496,55 +518,60 @@ class QEffGraniteMoeTopKGating(GraniteMoeTopKGating):
                 num of experts.
 
         """
-        logits = self.layer(hidden_states).float()
-        top_k_logits, top_k_indices = torch.topk(logits, self.top_k, dim=1)  # [num_tokens, top_k]
-        top_k_gates = torch.softmax(top_k_logits, dim=1).type_as(hidden_states)  # [num_tokens, top_k]
 
-        B, K = top_k_indices.shape
-        E = int(self.num_experts)
-        flat = top_k_indices.reshape(-1)
-        mask = torch.zeros((B * K, E), dtype=torch.int64, device=top_k_indices.device)
-        mask[torch.arange(B * K, device=flat.device), flat] = 1
-        expert_mask = mask.view(B, K, E).permute(2, 1, 0)
-        return top_k_gates, expert_mask, logits, self.num_experts
+        logits = torch.nn.functional.linear(hidden_states, self.weight).float()
 
-
-class QEffGraniteMoeMoE(GraniteMoeMoE):
-    def forward(self, layer_input):
-        """
-        Forward pass of the mixture of experts layer.
-
-        Args:
-            layer_input (Tensor):
-                Input tensor.
-
-        Returns:
-            Tensor:
-                Output tensor.
-            Tensor:
-                Router logits.
-        """
-        bsz, length, emb_size = layer_input.size()
-        layer_input = layer_input.reshape(-1, emb_size)
-        topk_gates, expert_mask, router_logits, num_experts = self.router(layer_input)
-        final_hidden_states = torch.zeros_like(layer_input)
-        for expert_idx in range(num_experts):
-            mask = expert_mask[expert_idx].transpose(0, 1).to(layer_input.dtype)
-            mask_weight = torch.einsum("be,be->b", topk_gates, mask.to(topk_gates.dtype))[:, None]
-            hidden_states = self.input_linear(layer_input, expert_idx)
-            chunked_hidden_states = hidden_states.chunk(2, dim=-1)
-            hidden_states = self.activation(chunked_hidden_states[0]) * chunked_hidden_states[1]
-            expert_outputs = self.output_linear(hidden_states, expert_idx)
-            current_hidden_states = torch.where(mask_weight > 0, expert_outputs * mask_weight, 0.0)
-            final_hidden_states += current_hidden_states
-        final_hidden_states = final_hidden_states.view(bsz, length, self.input_size)
-        return final_hidden_states, router_logits
+        top_k_logits, top_k_index = torch.topk(logits, self.top_k, dim=-1)
+        top_k_logits = top_k_logits - top_k_logits[..., :1]
+        top_k_weights = top_k_logits.exp()
+        if self.top_k == 2:
+            top_k_weights_sum = top_k_weights[..., 0:1] + top_k_weights[..., 1:2]
+        else:
+            top_k_weights_sum = top_k_weights.sum(dim=-1, keepdim=True)
+        top_k_weights = (top_k_weights / top_k_weights_sum).to(hidden_states.dtype)
+        return top_k_index, top_k_weights, logits
 
 
-class QEffGraniteMoeParallelExperts(GraniteMoeParallelExperts):
+class QEffGraniteMoeMoE(QEffMoEBlockMixin, GraniteMoeMoE):
+    _moe_return_router_logits = True
+    _moe_flavour = MoEFlavour.SIMPLE_LOOP
+    supported_moe_flavours = (MoEFlavour.SIMPLE_LOOP,)
+    supports_moe_decode_bmm = False
+
+    def transform_weights(self) -> MoEWeights:
+        if getattr(self, "weights_transformed", False):
+            return self.moe_weights
+        self.moe_weights = build_canonical_expert_weights(
+            gate_up=self.experts.gate_up_proj,
+            down=self.experts.down_proj,
+            fused=True,
+            fused_split_dim=1,
+            transpose_gate_up=True,
+            transpose_down=True,
+            clone=True,
+        )
+        self.activation = self.experts.act_fn
+        delete_module_attrs(self.experts, "gate_up_proj", "down_proj")
+        self.weights_transformed = True
+        return self.moe_weights
+
+    @property
+    def moe_profile(self) -> MoEProfile:
+        return MoEProfile(expert_mlp=partial(silu_glu_mlp, act_fn=self.activation))
+
+    def route(self, x: torch.Tensor):
+        top_k_index, top_k_weights, router_logits = self.router(x)
+        routing_weights = torch.zeros(
+            (x.shape[0], self.experts.num_experts), dtype=top_k_weights.dtype, device=top_k_weights.device
+        )
+        routing_weights.scatter_(1, top_k_index, top_k_weights)
+        return routing_weights.to(x.dtype), router_logits
+
+
+class QEffGraniteMoeExperts(GraniteMoeExperts):
     def forward(self, inputs, expert_size):
         """
-        Forward pass of the QEffGraniteMoeParallelExperts module.
+        Forward pass of the QEffGraniteMoeExperts module.
         Args:
             inputs (Tensor):
                 Input tensor.
@@ -577,6 +604,8 @@ class QEffGraniteMoeForCausalLM(GraniteMoeForCausalLM):
         input_ids: torch.LongTensor = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
+        block_table: Optional[torch.LongTensor] = None,
+        slot_id: Optional[torch.LongTensor] = None,
         past_key_values: Optional[Union[Cache, List[torch.FloatTensor]]] = None,
         comp_ctx_lengths: Optional[torch.LongTensor] = None,
         batch_index: Optional[torch.LongTensor] = None,
@@ -603,10 +632,10 @@ class QEffGraniteMoeForCausalLM(GraniteMoeForCausalLM):
         Example:
 
         ```python
-        >>> from transformers import AutoTokenizer, GraniteForCausalLM
+        >>> from transformers import AutoTokenizer, GraniteMoeForCausalLM
 
-        >>> model = GraniteForCausalLM.from_pretrained("meta-granite/Granite-2-7b-hf")
-        >>> tokenizer = AutoTokenizer.from_pretrained("meta-granite/Granite-2-7b-hf")
+        >>> model = GraniteMoeForCausalLM.from_pretrained("ibm-granite/granite-3.1-1b-a400m-base")
+        >>> tokenizer = AutoTokenizer.from_pretrained("ibm-granite/granite-3.1-1b-a400m-base")
 
         >>> prompt = "Hey, are you conscious? Can you talk to me?"
         >>> inputs = tokenizer(prompt, return_tensors="pt")
@@ -614,7 +643,6 @@ class QEffGraniteMoeForCausalLM(GraniteMoeForCausalLM):
         >>> # Generate
         >>> generate_ids = model.generate(inputs.input_ids, max_length=30)
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
-        "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -625,6 +653,8 @@ class QEffGraniteMoeForCausalLM(GraniteMoeForCausalLM):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
+            block_table=block_table,
+            slot_id=slot_id,
             past_key_values=past_key_values,
             comp_ctx_lengths=comp_ctx_lengths,
             batch_index=batch_index,
