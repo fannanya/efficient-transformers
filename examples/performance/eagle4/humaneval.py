@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from transformers import AutoConfig, AutoTokenizer
 
-from examples.performance.eagle4.eagle4 import build_prompt, run_target_greedy, write_json
+from examples.performance.eagle4.utils import build_prompt, run_target_greedy, write_json
 from QEfficient.generation.cloud_infer import QAICInferenceSession
 from QEfficient.generation.eagle4_generation import (
     QAICQwenEagle4Target,

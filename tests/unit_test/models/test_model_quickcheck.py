@@ -9614,6 +9614,88 @@ def test_qaic_input_dumper_records_kv_slice_handoff_inputs(tmp_path):
     assert kv_path.stat().st_size == kv_cache.nbytes
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--tlm-devices", "0,0"],
+        ["--tlm-devices", "-1"],
+        ["--dlm-devices", "0"],
+        ["--tlm-cores", "0"],
+        ["--num-draft-tokens", "2"],
+        ["--max-new-tokens", "0"],
+        ["--ctx-len", "0"],
+    ],
+)
+def test_eagle4_basic_example_rejects_invalid_configuration(options):
+    from examples.performance.eagle4.basic_inference_text import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args(options)
+
+
+def test_eagle4_basic_example_defaults_and_compile_only(monkeypatch):
+    from examples.performance.eagle4 import basic_inference_text
+
+    arguments = basic_inference_text.parse_args([])
+    assert arguments.verify
+    assert arguments.draft_output_mode == "all_positions"
+    assert arguments.num_draft_tokens == 7
+    assert arguments.tlm_devices == [0, 1, 2, 3]
+    assert arguments.dlm_devices == [4, 5, 6, 7]
+    prepared = []
+    monkeypatch.setattr(basic_inference_text, "prepare_qpcs", prepared.append)
+    monkeypatch.setattr(basic_inference_text, "run_qaic", lambda arguments: pytest.fail("Unexpected device activation"))
+    basic_inference_text.main(["--compile-only"])
+    assert len(prepared) == 1
+
+
+def test_eagle4_basic_example_compiles_once_and_checks_manifests(monkeypatch, tmp_path):
+    import json
+
+    from examples.performance.eagle4 import basic_inference_text
+
+    compiled = []
+
+    def compile_component(arguments):
+        component = arguments.action.removeprefix("compile-")
+        compiled.append(component)
+        qpc = tmp_path / component / "qpc"
+        qpc.mkdir(parents=True)
+        manifest = {
+            "qpc": str(qpc),
+            "context_length": arguments.context_length,
+            "prefill_seq_len": arguments.prefill_seq_len,
+            "num_devices": arguments.num_devices,
+            "num_cores": arguments.num_cores,
+        }
+        if component == "target":
+            manifest.update(
+                target_checkpoint=arguments.target,
+                draft_checkpoint=arguments.draft,
+                block_size=arguments.num_draft_tokens + 1,
+            )
+        else:
+            manifest.update(
+                checkpoint=arguments.draft,
+                extend_seq_len=arguments.num_draft_tokens + 1,
+                output_mode=arguments.draft_output_mode,
+            )
+        (arguments.output / f"{component}.json").write_text(json.dumps(manifest))
+
+    monkeypatch.setattr(basic_inference_text, "compile_target", compile_component)
+    monkeypatch.setattr(basic_inference_text, "compile_draft", compile_component)
+    arguments = basic_inference_text.parse_args(["--qpcs", str(tmp_path)])
+    basic_inference_text.prepare_qpcs(arguments)
+    basic_inference_text.prepare_qpcs(arguments)
+    assert compiled == ["target", "draft"]
+    manifest_path = tmp_path / "draft.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["num_cores"] = 16
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="does not match"):
+        basic_inference_text.prepare_qpcs(arguments)
+
+
 def _eagle4_tiny_config():
     from transformers import LlamaConfig
 

@@ -1,3 +1,17 @@
+.qeff-cache/
+.validation-qeff/
+.venv/
+checkpoints/
+qpcs/
+run-results/
+.env
+.env.*
+.secrets/
+*.safetensors
+*.onnx
+*.onnx.weights
+*.qpc
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

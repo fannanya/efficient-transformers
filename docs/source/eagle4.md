@@ -28,7 +28,7 @@ rescoring within that shortlist, and top-one argmax output. Seven autoregressive
 proposals plus the target root produce an eight-position verification block.
 A prefill length of 128 does not mean 128 draft proposals.
 
-The performance CLI defaults new draft exports to `--draft-output-mode last_valid`.
+The clean text example defaults to `--draft-output-mode all_positions`, matching the archived benchmark. The advanced CLI can request `--draft-output-mode last_valid`.
 This selects the final non-padding decoder hidden state before the final norm
 and unchanged candidate head. Outputs are one token `[batch, 1]` and one recurrent
 hidden vector `[batch, 1, hidden_size]`. Decoder computation and retained KV
@@ -54,7 +54,7 @@ the full retained-cache shape. Such graphs require `key_positions` as an extra
 runtime input. Context scatter, projection fusion and compiler scheduling are
 opt-in candidates requiring matched parity and performance measurements.
 
-See `examples/performance/eagle4/README.md` for 4×8
+See `EAGLE4.md` and `examples/performance/eagle4/README.md` for 4×8
 compile commands, the full-cache/active-span contract and strict HumanEval
 comparison commands. CPU unit tests are not evidence of large-model on-device
 parity; validate freshly compiled QPCs before making speed or acceptance claims.

@@ -9,8 +9,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from examples.performance.eagle4.eagle4 import write_json
 from examples.performance.eagle4.qpc_optimization import optimize_graph
+from examples.performance.eagle4.utils import write_json
 
 
 def main():

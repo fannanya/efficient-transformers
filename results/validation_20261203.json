@@ -1,0 +1,98 @@
+{
+  "validation_date": "2026-12-03",
+  "scope": "Fresh offline validation of the cleaned publication package; historical hardware measurements remain separate.",
+  "provenance": {
+    "qefficient_base_commit": "4a71a19aac4105f94eefb800f4f92456e1ba1a67",
+    "eagle_source_snapshot": "3c9c663ac27bfb0170ec175d063ec00153e6c074",
+    "latest_local_source_commit_checked": "7cf321f11d78a29c7857a104fa47f5aafcfa57e4",
+    "eagle_implementation_unchanged_since_snapshot": true,
+    "unrelated_newer_dflash2_tree_changes_excluded": true,
+    "clean_example_is_a_publication_cleanup": true
+  },
+  "environment": {
+    "hardware_used": false,
+    "model_checkpoints_downloaded": false,
+    "device_compilation_performed": false,
+    "dependency_installation_performed": false,
+    "existing_dependency_environment_used": true,
+    "variables": {
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "OMP_NUM_THREADS": "1",
+      "MKL_NUM_THREADS": "1",
+      "PYTHONPATH": "$PWD",
+      "QEFF_HOME": "$PWD/.validation-qeff"
+    },
+    "versions": {
+      "torch": "2.7.0+cpu",
+      "transformers": "5.19.0",
+      "onnx": "1.18.0",
+      "onnxruntime": "1.22.0",
+      "ruff": "0.17.4"
+    }
+  },
+  "tests": {
+    "all_selected_tests_passed": true,
+    "unique_passed": 456,
+    "runs": [
+      {
+        "name": "eagle4_unit_and_example",
+        "command": "python -m pytest tests/unit_test/models/test_model_quickcheck.py tests/unit_test/transforms/test_dflash_transform.py -k eagle4 -q --tb=short",
+        "passed": 159,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "deselected": 627,
+        "seconds": 25.397
+      },
+      {
+        "name": "adjacent_transform_regressions",
+        "command": "python -m pytest tests/unit_test/transforms/test_dflash_transform.py -k 'not eagle4' -q --tb=short",
+        "passed": 198,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "deselected": 4,
+        "seconds": 120.566
+      },
+      {
+        "name": "qwen_target_and_recurrent_state_regressions",
+        "command": "python -m pytest tests/unit_test/models/test_model_quickcheck.py -k '(qwen3_5 or recurrent_state_dtype_override) and not eagle4' -q --tb=short",
+        "passed": 99,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "deselected": 485,
+        "seconds": 141.852
+      }
+    ]
+  },
+  "preflight": {
+    "date": "2026-12-03",
+    "shared_lint_baseline_findings": 107,
+    "shared_lint_current_findings": 107,
+    "introduced_shared_lint_findings": 0,
+    "new_eagle_code_lint_passed": true,
+    "lint_exceptions": [
+      "EXE002: workspace reports files executable",
+      "N999: existing QEfficient package spelling"
+    ],
+    "dependency_pins_unchanged": true,
+    "pyproject_sha256": "006efc85bb277943366b1742980464fd96db60aba152dcd39886b4ea6585f42d",
+    "cli_help_smokes_passed": [
+      "examples.performance.eagle4.basic_inference_text",
+      "examples.performance.eagle4.eagle4",
+      "examples.performance.eagle4.humaneval",
+      "examples.performance.eagle4.optimize_qpc",
+      "examples.performance.eagle4.profile_draft"
+    ],
+    "private_marker_scan_passed": true,
+    "unrelated_tree_integration_excluded": true
+  },
+  "limitations": [
+    "Offline tiny-fixture and mocked-session tests do not establish full-checkpoint AI100 token parity or throughput.",
+    "Archived December 2 HumanEval speculation failed same-QPC greedy parity at HumanEval/83; full-model correctness remains unresolved.",
+    "No new hardware result is claimed for this cleaned code or its optional last_valid output contract.",
+    "Inherited upstream whitespace and shared-file lint findings are retained; new Eagle code and additions were checked separately."
+  ]
+}

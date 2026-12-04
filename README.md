@@ -82,6 +82,10 @@
 - [04/2024] Initial release of [efficient transformers](https://github.com/quic/efficient-transformers) for seamless inference on pre-trained LLMs.
 </details>
 
+## EAGLE-4 research implementation
+
+See [EAGLE4.md](EAGLE4.md) for the clean text example, setup, and run instructions, and [EAGLE4_RESULTS.md](EAGLE4_RESULTS.md) for measured results and the unresolved full-model parity gate.
+
 # Overview
 
 ## Train anywhere, Infer on Qualcomm Cloud AI with a Developer-centric Toolchain

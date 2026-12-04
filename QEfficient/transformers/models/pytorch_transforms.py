@@ -1433,7 +1433,7 @@ class DFlash2TLMTransform:
 
         draft_block_size = qaic_config.get("dflash_block_size")
         target_ids_from_checkpoint = bool(checkpoint and not target_layer_ids)
-        if checkpoint and (not target_layer_ids or draft_block_size is None or qaic_config.get("dflash_tree", False)):
+        if checkpoint and (not target_layer_ids or draft_block_size is None):
             from transformers import AutoConfig
 
             draft_config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
@@ -1500,25 +1500,6 @@ class DFlash2TLMTransform:
         if draft_block_size is not None:
             text_model.dflash_chunk_size = int(draft_block_size)
             qaic_config["dflash_block_size"] = text_model.dflash_chunk_size
-        if qaic_config.get("dflash_tree", False):
-            from QEfficient.generation.dflash_tree_generation import DFlashTreeConfig
-
-            if model.config.model_type != "qwen3_5":
-                raise ValueError("Experimental DFlash trees currently require the dense Qwen3.5 hybrid target.")
-            if not checkpoint:
-                raise ValueError("DFlash tree metadata must come from a DFlash2 checkpoint.")
-            tree_config = DFlashTreeConfig.from_model_config(draft_config, width=qaic_config.get("dflash_tree_width"))
-            text_model.dflash_tree_nodes = tree_config.node_count
-            text_model.dflash_tree_width = tree_config.width
-            text_model.dflash_tree_prefill = int(qaic_config.get("dflash_tree_prefill", 128))
-            if text_model.dflash_tree_prefill < 1 or text_model.dflash_tree_prefill % text_model.dflash_chunk_size:
-                raise ValueError("Tree prefill width must be a positive multiple of the draft block size.")
-            if text_model.dflash_tree_prefill == text_model.dflash_chunk_size + tree_config.node_count:
-                raise ValueError("Tree verify and prefill shapes must be distinct for compiler specialization.")
-            qaic_config["dflash_tree_width"] = tree_config.width
-            for layer in text_model.layers:
-                if layer.layer_type == "full_attention":
-                    layer.self_attn.dflash_tree_enabled = True
         model.target_layer_ids = target_layer_ids
         qaic_config["target_layer_ids"] = target_layer_ids
         return model, True

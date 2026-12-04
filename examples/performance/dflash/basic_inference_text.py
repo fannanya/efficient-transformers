@@ -110,9 +110,6 @@ def parse_args():
     # Optional pre-built QPCs (skip compilation)
     p.add_argument("--tlm_qpc", default=None, help="Pre-compiled TLM qpc dir (skip TLM compile).")
     p.add_argument("--dlm_qpc", default=None, help="Pre-compiled DLM qpc dir (skip DLM compile).")
-    p.add_argument("--tree", action="store_true", help="Opt in to experimental DFlash2 hybrid tree verification.")
-    p.add_argument("--tree-width", type=int, default=None, help="Tree beam width; default: checkpoint selector_top_k.")
-    p.add_argument("--selector-checkpoint", default=None, help="Tree selector safetensors checkpoint override.")
     p.add_argument(
         "--disagg-tlm",
         "--disagg_tlm",
@@ -185,13 +182,6 @@ def main():
     tlm_config = AutoConfig.from_pretrained(tlm_repo, token=args.hf_token)
     config = AutoConfig.from_pretrained(dlm_repo, token=args.hf_token, trust_remote_code=True)
     args.enable_thinking = resolve_enable_thinking(tlm_config, config, args.enable_thinking)
-    if args.tree:
-        from examples.performance.dflash.tree_inference import run_tree_example
-
-        run_tree_example(args, tlm_repo, dlm_repo, tlm_config, config)
-        return
-    if args.tree_width is not None or args.selector_checkpoint is not None:
-        raise ValueError("Tree-specific options require --tree; the normal argmax path is unchanged.")
     logger.info(f"Thinking: {args.enable_thinking}")
     block_size = get_dflash_block_size(config)
     get_dlm_target_seq_len(block_size, args.prefill_seq_len, args.dlm_target_seq_len)
